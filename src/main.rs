@@ -5,6 +5,7 @@ mod dns;
 mod handler;
 mod http;
 mod limits;
+mod loop_guard;
 mod pac;
 mod socks4;
 mod socks5;

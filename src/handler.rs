@@ -14,6 +14,7 @@ use crate::config::{Credential, TlsSettings};
 use crate::dns::CachedResolver;
 use crate::http;
 use crate::limits::{with_timeout, Activity, ConnectionLimits, IdleGuard};
+use crate::loop_guard;
 use crate::pac;
 use crate::socks4;
 use crate::socks5;
@@ -124,6 +125,13 @@ async fn connect_socks_upstream(
     port: u16,
 ) -> io::Result<(TcpStream, bool)> {
     let ips = state.resolver.lookup_ips_for(host).await?;
+    if loop_guard::any_targets_self(&ips, port, &state.listen_host, state.listen_port) {
+        log::warn!("refusing SOCKS request to {host}:{port} ({ips:?}): target is this proxy");
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("loop detected: {host}:{port} targets this proxy"),
+        ));
+    }
     let decision = state.policy.decide(host, &ips);
     if let Some(reason) = &decision.reason {
         log::debug!("policy for {host} ({reason}): evade={}", decision.evade);
@@ -232,8 +240,24 @@ async fn handle_http(stream: TcpStream, state: &RuntimeState) -> io::Result<()> 
         req.host,
         req.port
     );
+    if loop_guard::has_own_via(&headers) {
+        log::warn!(
+            "refusing HTTP request from {addr:?} to {}:{}: already forwarded by this proxy (Via)",
+            req.host,
+            req.port
+        );
+        return reject_loop(&mut writer, &req.version).await;
+    }
     let ips = state.resolver.lookup_ips_for(&req.host).await?;
     log::debug!("resolved host: {ips:?}");
+    if loop_guard::any_targets_self(&ips, req.port, &state.listen_host, state.listen_port) {
+        log::warn!(
+            "refusing HTTP request from {addr:?} to {}:{} ({ips:?}): target is this proxy",
+            req.host,
+            req.port
+        );
+        return reject_loop(&mut writer, &req.version).await;
+    }
 
     let decision = state.policy.decide(&req.host, &ips);
     if let Some(reason) = &decision.reason {
@@ -266,7 +290,9 @@ async fn handle_http(stream: TcpStream, state: &RuntimeState) -> io::Result<()> 
             .write_all(format!("{} 200 OK\r\n\r\n", req.version).as_bytes())
             .await?;
     } else {
-        let forwarded_head = http::format_upstream_request_head(&req, &headers);
+        let via = loop_guard::via_value(&req.version);
+        let forwarded_head =
+            http::format_upstream_request_head_with_via(&req, &headers, Some(&via));
         upstream_writer.write_all(forwarded_head.as_bytes()).await?;
     }
 
@@ -281,6 +307,14 @@ async fn handle_http(stream: TcpStream, state: &RuntimeState) -> io::Result<()> 
         state.limits.idle_timeout,
     )
     .await
+}
+
+/// Answers a request that would loop back into this proxy with `508 Loop Detected`.
+async fn reject_loop<W: AsyncWrite + Unpin>(writer: &mut W, version: &str) -> io::Result<()> {
+    let resp =
+        format!("{version} 508 Loop Detected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    writer.write_all(resp.as_bytes()).await?;
+    writer.shutdown().await
 }
 
 /// Legacy test-friendly entrypoint for HTTP/HTTPS proxy handling.
@@ -1313,5 +1347,158 @@ mod tests {
             .expect("handshake timeout did not fire")
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    async fn loop_test_proxy(
+        listen_host: &str,
+    ) -> (SocketAddr, Arc<RuntimeState>, tokio::net::TcpListener) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let resolver = Arc::new(
+            CachedResolver::new("127.0.0.1", DNSServerKind::Tcp, IpPreference::Any)
+                .await
+                .unwrap(),
+        );
+        let base = test_state(resolver, EvadePolicy::default(), vec![], None, 4, false);
+        let state = Arc::new(RuntimeState {
+            listen_host: listen_host.to_string(),
+            listen_port: addr.port(),
+            resolver: base.resolver.clone(),
+            tls: base.tls.clone(),
+            limits: ConnectionLimits::default(),
+            spoofer: None,
+            policy: EvadePolicy::default(),
+            auth: vec![],
+            pac_path: None,
+            pac_proxy: None,
+        });
+        (addr, state, listener)
+    }
+
+    /// Accepts every connection on `listener`, counting them, until the test ends.
+    fn spawn_counting_server(
+        listener: tokio::net::TcpListener,
+        state: Arc<RuntimeState>,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let st = state.clone();
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, st).await;
+                });
+            }
+        });
+        accepted
+    }
+
+    async fn send_and_read(addr: SocketAddr, request: &[u8]) -> String {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(request).await.unwrap();
+        let mut resp = String::new();
+        timeout(Duration::from_secs(5), client.read_to_string(&mut resp))
+            .await
+            .expect("proxy did not answer")
+            .unwrap();
+        resp
+    }
+
+    #[tokio::test]
+    async fn origin_form_request_to_own_address_is_rejected_without_looping() {
+        let (addr, state, listener) = loop_test_proxy("127.0.0.1").await;
+        let accepted = spawn_counting_server(listener, state);
+        let req = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", addr.port());
+        let resp = send_and_read(addr, req.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 508 Loop Detected"), "{resp}");
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn absolute_and_connect_requests_to_own_address_are_rejected() {
+        let (addr, state, listener) = loop_test_proxy("0.0.0.0").await;
+        let accepted = spawn_counting_server(listener, state);
+        let port = addr.port();
+        let get =
+            format!("GET http://localhost:{port}/x HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n");
+        assert!(send_and_read(addr, get.as_bytes())
+            .await
+            .starts_with("HTTP/1.1 508"));
+        let connect = format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n");
+        assert!(send_and_read(addr, connect.as_bytes())
+            .await
+            .starts_with("HTTP/1.1 508"));
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn request_carrying_own_via_token_is_rejected_before_connecting() {
+        use tokio::net::TcpListener;
+
+        // A real upstream that must never be contacted.
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let (addr, state, listener) = loop_test_proxy("127.0.0.1").await;
+        spawn_counting_server(listener, state);
+        let req = format!(
+            "GET http://127.0.0.1:{upstream_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nVia: {}\r\n\r\n",
+            loop_guard::via_value("HTTP/1.1")
+        );
+        let resp = send_and_read(addr, req.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 508 Loop Detected"), "{resp}");
+        assert!(timeout(Duration::from_millis(200), upstream.accept())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn forwarded_http_request_carries_via_token() {
+        use tokio::net::TcpListener;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            let (sock, _) = upstream.accept().await.unwrap();
+            let mut reader = BufReader::new(sock);
+            let (_line, headers) = read_request_head(&mut reader).await.unwrap();
+            let mut sock = reader.into_inner();
+            sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            sock.shutdown().await.unwrap();
+            headers
+        });
+        let (addr, state, listener) = loop_test_proxy("127.0.0.1").await;
+        spawn_counting_server(listener, state);
+        let req = format!(
+            "GET http://127.0.0.1:{upstream_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nVia: 1.0 other\r\n\r\n"
+        );
+        let resp = send_and_read(addr, req.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 204"), "{resp}");
+        let headers = upstream_task.await.unwrap();
+        assert!(headers.contains("Via: 1.0 other\r\n"), "{headers}");
+        assert!(loop_guard::has_own_via(&headers), "{headers}");
+    }
+
+    #[tokio::test]
+    async fn socks5_connect_to_own_address_is_refused() {
+        let (addr, state, listener) = loop_test_proxy("127.0.0.1").await;
+        let accepted = spawn_counting_server(listener, state);
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut method = [0u8; 2];
+        client.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [0x05, 0x00]);
+        let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        req.extend_from_slice(&addr.port().to_be_bytes());
+        client.write_all(&req).await.unwrap();
+        let mut rep = [0u8; 2];
+        client.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep, [0x05, socks5::REP_GENERAL_FAILURE]);
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

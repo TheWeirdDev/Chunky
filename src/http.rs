@@ -172,6 +172,16 @@ pub fn verify_basic_auth(headers: &str, credentials: &[Credential]) -> bool {
 /// Formats the plain-HTTP request line + headers for forwarding to the origin server,
 /// converting absolute-form URIs to origin-form and stripping proxy-only headers.
 pub fn format_upstream_request_head(req: &HttpRequest, headers: &str) -> String {
+    format_upstream_request_head_with_via(req, headers, None)
+}
+
+/// Like [`format_upstream_request_head`], additionally appending a `Via` hop
+/// (RFC 9110 §7.6.3) so forwarding loops through this proxy can be detected.
+pub fn format_upstream_request_head_with_via(
+    req: &HttpRequest,
+    headers: &str,
+    via: Option<&str>,
+) -> String {
     let mut out = format!("{} {} {}\r\n", req.method, req.path_and_query, req.version);
     for line in headers.split("\r\n") {
         if line.is_empty() {
@@ -186,6 +196,11 @@ pub fn format_upstream_request_head(req: &HttpRequest, headers: &str) -> String 
             }
         }
         out.push_str(line);
+        out.push_str("\r\n");
+    }
+    if let Some(via) = via {
+        out.push_str("Via: ");
+        out.push_str(via);
         out.push_str("\r\n");
     }
     out.push_str("\r\n");
@@ -296,6 +311,20 @@ mod tests {
         assert_eq!(
             formatted,
             "POST /submit?x=1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn upstream_request_with_via_appends_hop_after_existing_headers() {
+        let req = parse("GET http://example.com/ HTTP/1.1\r\n").unwrap();
+        let headers = "Host: example.com\r\nVia: 1.0 upstream\r\n\r\n";
+        assert_eq!(
+            format_upstream_request_head_with_via(&req, headers, Some("1.1 chunky-x")),
+            "GET / HTTP/1.1\r\nHost: example.com\r\nVia: 1.0 upstream\r\nVia: 1.1 chunky-x\r\n\r\n"
+        );
+        assert_eq!(
+            format_upstream_request_head_with_via(&req, headers, None),
+            format_upstream_request_head(&req, headers)
         );
     }
 
