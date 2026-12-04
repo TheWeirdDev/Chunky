@@ -587,10 +587,16 @@ impl Spoofer {
                     index,
                     l2_len: interface_l2_len(&iface),
                 })?;
-                log::info!("SNI spoofing ready on default interface {iface} (fake SNI {})", options.fake_sni);
+                log::info!(
+                    "SNI spoofing ready on default interface {iface} (fake SNI {})",
+                    options.fake_sni
+                );
             }
         } else {
-            log::info!("SNI spoofing ready (dynamic interface detection, fake SNI {})", options.fake_sni);
+            log::info!(
+                "SNI spoofing ready (dynamic interface detection, fake SNI {})",
+                options.fake_sni
+            );
         }
 
         Ok(spoofer)
@@ -865,7 +871,8 @@ fn ipv4_interface_name(target: Ipv4Addr) -> io::Result<Option<String>> {
     let entry_size = std::mem::size_of::<libc::ifreq>();
     for chunk in buf[..filled].chunks_exact(entry_size) {
         // SAFETY: `chunk` has exact size and we read unaligned `ifreq`.
-        let req: libc::ifreq = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const libc::ifreq) };
+        let req: libc::ifreq =
+            unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const libc::ifreq) };
         // SAFETY: accessing sockaddr inside union; check sa_family before reading sockaddr_in.
         let family = unsafe { req.ifr_ifru.ifru_addr.sa_family };
         if family as i32 == libc::AF_INET {
@@ -1063,7 +1070,14 @@ mod tests {
     }
 
     fn outbound_v4(seq: u32, ack: u32, flags: u16, payload: &[u8]) -> Vec<u8> {
-        frame_v4((LOCAL_V4, LPORT), (REMOTE_V4, RPORT), seq, ack, flags, payload)
+        frame_v4(
+            (LOCAL_V4, LPORT),
+            (REMOTE_V4, RPORT),
+            seq,
+            ack,
+            flags,
+            payload,
+        )
     }
 
     fn inbound_v4(seq: u32, ack: u32, flags: u16) -> Vec<u8> {

@@ -80,7 +80,9 @@ pub fn find_client_hello_split_points(payload: &[u8]) -> Vec<usize> {
         return points;
     };
     pos += 2;
-    let ext_end = pos.saturating_add(ext_total_len as usize).min(payload.len());
+    let ext_end = pos
+        .saturating_add(ext_total_len as usize)
+        .min(payload.len());
 
     while pos + 4 <= ext_end {
         let ext_type = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
@@ -198,7 +200,10 @@ mod tests {
         let points = find_client_hello_split_points(&payload);
         assert_eq!(points.len(), 2);
 
-        let sni_pos = payload.windows(sni.len()).position(|w| w == sni.as_bytes()).unwrap();
+        let sni_pos = payload
+            .windows(sni.len())
+            .position(|w| w == sni.as_bytes())
+            .unwrap();
         assert_eq!(points[0], sni_pos + sni.len() / 2);
 
         let ech_pos = payload.windows(ech.len()).position(|w| w == ech).unwrap();

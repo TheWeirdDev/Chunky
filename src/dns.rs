@@ -67,7 +67,14 @@ impl CacheState {
         Some(entry.ips.clone())
     }
 
-    fn insert(&mut self, host: String, ips: Vec<IpAddr>, expires_at: Instant, now: Instant, capacity: usize) {
+    fn insert(
+        &mut self,
+        host: String,
+        ips: Vec<IpAddr>,
+        expires_at: Instant,
+        now: Instant,
+        capacity: usize,
+    ) {
         if capacity == 0 {
             return;
         }
@@ -174,7 +181,9 @@ impl CachedResolver {
         let (ips, record_ttl) = match &self.upstream {
             Upstream::Hickory(resolver) => {
                 let lookup = resolver.lookup_ip(host).await?;
-                let ttl = lookup.valid_until().saturating_duration_since(Instant::now());
+                let ttl = lookup
+                    .valid_until()
+                    .saturating_duration_since(Instant::now());
                 let ips: Vec<IpAddr> = lookup.iter().collect();
                 (ips, Some(ttl))
             }

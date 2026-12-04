@@ -8,9 +8,7 @@ use serde::Deserialize;
 use crate::args::{Args, RuleModeArg};
 use crate::bypass::{BypassList, EvadePolicy, RuleMode};
 use crate::dns::{DNSServerKind, IpPreference};
-use crate::limits::{
-    ConnectionLimits, DEFAULT_HANDSHAKE_TIMEOUT_SECS, DEFAULT_IDLE_TIMEOUT_SECS,
-};
+use crate::limits::{ConnectionLimits, DEFAULT_HANDSHAKE_TIMEOUT_SECS, DEFAULT_IDLE_TIMEOUT_SECS};
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8000;
@@ -207,19 +205,14 @@ impl ResolvedConfig {
         let prefer = resolve_ip_preference(args, toml.dns.prefer.as_deref())?;
 
         let mut bootstrap = Vec::new();
-        for raw in toml
-            .dns
-            .bootstrap
-            .iter()
-            .chain(args.dns_bootstrap.iter())
-        {
+        for raw in toml.dns.bootstrap.iter().chain(args.dns_bootstrap.iter()) {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let ip = trimmed.parse::<IpAddr>().map_err(|e| {
-                invalid_input(format!("invalid DNS bootstrap IP {trimmed:?}: {e}"))
-            })?;
+            let ip = trimmed
+                .parse::<IpAddr>()
+                .map_err(|e| invalid_input(format!("invalid DNS bootstrap IP {trimmed:?}: {e}")))?;
             bootstrap.push(ip);
         }
 
@@ -481,7 +474,14 @@ mod tests {
         assert_eq!(resolved.limits.idle_timeout, Duration::from_secs(60));
         assert_eq!(resolved.limits.handshake_timeout, Duration::from_secs(5));
 
-        let args = parse_args(&["--max-connections", "0", "--idle-timeout", "0", "--handshake-timeout", "9"]);
+        let args = parse_args(&[
+            "--max-connections",
+            "0",
+            "--idle-timeout",
+            "0",
+            "--handshake-timeout",
+            "9",
+        ]);
         let resolved = ResolvedConfig::merge(&args, toml).unwrap();
         assert_eq!(resolved.limits.max_connections, Some(0));
         assert_eq!(resolved.limits.idle_timeout, Duration::ZERO);

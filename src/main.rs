@@ -135,12 +135,17 @@ async fn build_runtime_state(
                 log::info!("Rule mode: bypass (matched destinations skip DPI evasion)");
             }
             RuleMode::Evade => {
-                log::info!("Rule mode: evade allowlist (only matched destinations use DPI evasion)");
+                log::info!(
+                    "Rule mode: evade allowlist (only matched destinations use DPI evasion)"
+                );
             }
         }
     }
     if !cfg.auth.is_empty() {
-        log::info!("Proxy authentication enabled ({} credential(s))", cfg.auth.len());
+        log::info!(
+            "Proxy authentication enabled ({} credential(s))",
+            cfg.auth.len()
+        );
     }
     if let Some(pac) = &cfg.pac_path {
         log::info!("PAC endpoint enabled at {pac}");
@@ -218,7 +223,11 @@ async fn main() -> io::Result<()> {
     ));
 
     let listener = TcpListener::bind((cfg.host.as_str(), cfg.port)).await?;
-    log::info!("Listening on {}:{} (HTTP/HTTPS + SOCKS4/5)", cfg.host, cfg.port);
+    log::info!(
+        "Listening on {}:{} (HTTP/HTTPS + SOCKS4/5)",
+        cfg.host,
+        cfg.port
+    );
 
     let (mut state, mut active_spoof) = build_runtime_state(cfg, None).await?;
 
@@ -312,17 +321,21 @@ mod tests {
         assert_eq!(limiter.available_permits(), 0);
 
         let _c2 = TcpStream::connect(addr).await.unwrap();
-        let blocked =
-            tokio::time::timeout(Duration::from_millis(100), accept_connection(&listener, &limiter))
-                .await;
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(100),
+            accept_connection(&listener, &limiter),
+        )
+        .await;
         assert!(blocked.is_err(), "second accept must wait for a free slot");
 
         drop(permit1);
-        let (_s2, _permit2) =
-            tokio::time::timeout(Duration::from_secs(5), accept_connection(&listener, &limiter))
-                .await
-                .expect("accept should proceed once a slot is free")
-                .unwrap();
+        let (_s2, _permit2) = tokio::time::timeout(
+            Duration::from_secs(5),
+            accept_connection(&listener, &limiter),
+        )
+        .await
+        .expect("accept should proceed once a slot is free")
+        .unwrap();
     }
 
     #[tokio::test]

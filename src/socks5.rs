@@ -43,7 +43,9 @@ pub async fn handshake(stream: &mut TcpStream, auth: &[Credential]) -> io::Resul
 
     if auth.is_empty() {
         if !methods.contains(&AUTH_NONE) {
-            let _ = stream.write_all(&[SOCKS5_VERSION, AUTH_NO_ACCEPTABLE]).await;
+            let _ = stream
+                .write_all(&[SOCKS5_VERSION, AUTH_NO_ACCEPTABLE])
+                .await;
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "SOCKS5 client did not offer no-auth method",
@@ -52,7 +54,9 @@ pub async fn handshake(stream: &mut TcpStream, auth: &[Credential]) -> io::Resul
         stream.write_all(&[SOCKS5_VERSION, AUTH_NONE]).await?;
     } else {
         if !methods.contains(&AUTH_USERPASS) {
-            let _ = stream.write_all(&[SOCKS5_VERSION, AUTH_NO_ACCEPTABLE]).await;
+            let _ = stream
+                .write_all(&[SOCKS5_VERSION, AUTH_NO_ACCEPTABLE])
+                .await;
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "SOCKS5 client did not offer username/password auth",

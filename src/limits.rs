@@ -91,7 +91,10 @@ pub fn raise_nofile_limit() -> Option<u64> {
     };
     // SAFETY: `lim` is a valid, writable rlimit struct.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
-        log::warn!("Could not read the open file limit: {}", io::Error::last_os_error());
+        log::warn!(
+            "Could not read the open file limit: {}",
+            io::Error::last_os_error()
+        );
         return None;
     }
     let soft = lim.rlim_cur as u64;
@@ -226,7 +229,11 @@ pub struct IdleGuard<'a> {
 }
 
 impl IdleGuard<'_> {
-    pub async fn read<R: AsyncRead + Unpin>(&self, reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    pub async fn read<R: AsyncRead + Unpin>(
+        &self,
+        reader: &mut R,
+        buf: &mut [u8],
+    ) -> io::Result<usize> {
         if self.idle.is_zero() {
             return reader.read(buf).await;
         }
@@ -247,7 +254,11 @@ impl IdleGuard<'_> {
     }
 
     /// Writes all of `data`; a peer that stops reading for `idle` fails the write.
-    pub async fn write_all<W: AsyncWrite + Unpin>(&self, writer: &mut W, data: &[u8]) -> io::Result<()> {
+    pub async fn write_all<W: AsyncWrite + Unpin>(
+        &self,
+        writer: &mut W,
+        data: &[u8],
+    ) -> io::Result<()> {
         if self.idle.is_zero() {
             return writer.write_all(data).await;
         }
@@ -278,7 +289,10 @@ mod tests {
     #[test]
     fn auto_max_connections_leaves_headroom() {
         assert_eq!(auto_max_connections(1024), (1024 - 256) as usize / 3);
-        assert_eq!(auto_max_connections(1_048_576), (1_048_576 - 256) as usize / 3);
+        assert_eq!(
+            auto_max_connections(1_048_576),
+            (1_048_576 - 256) as usize / 3
+        );
     }
 
     #[test]
@@ -310,9 +324,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn raise_nofile_limit_never_lowers_the_limit() {
-        let mut before = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        let mut before = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
         // SAFETY: valid, writable rlimit struct.
-        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) }, 0);
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) },
+            0
+        );
         let after = raise_nofile_limit().expect("limit should be readable");
         #[allow(clippy::unnecessary_cast)]
         let before_soft = before.rlim_cur as u64;
@@ -322,11 +342,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn classifies_accept_errors() {
-        assert!(is_transient_accept_error(&io::Error::from_raw_os_error(libc::EMFILE)));
-        assert!(is_transient_accept_error(&io::Error::from_raw_os_error(libc::ENFILE)));
-        assert!(is_transient_accept_error(&io::Error::from(io::ErrorKind::ConnectionAborted)));
-        assert!(!is_transient_accept_error(&io::Error::from_raw_os_error(libc::EBADF)));
-        assert!(!is_transient_accept_error(&io::Error::from(io::ErrorKind::PermissionDenied)));
+        assert!(is_transient_accept_error(&io::Error::from_raw_os_error(
+            libc::EMFILE
+        )));
+        assert!(is_transient_accept_error(&io::Error::from_raw_os_error(
+            libc::ENFILE
+        )));
+        assert!(is_transient_accept_error(&io::Error::from(
+            io::ErrorKind::ConnectionAborted
+        )));
+        assert!(!is_transient_accept_error(&io::Error::from_raw_os_error(
+            libc::EBADF
+        )));
+        assert!(!is_transient_accept_error(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
     }
 
     #[cfg(unix)]
@@ -391,7 +421,10 @@ mod tests {
     async fn idle_guard_times_out_a_silent_reader() {
         let (mut a, _b) = tokio::io::duplex(64);
         let activity = Activity::new();
-        let guard = IdleGuard { idle: Duration::from_millis(50), activity: &activity };
+        let guard = IdleGuard {
+            idle: Duration::from_millis(50),
+            activity: &activity,
+        };
         let mut buf = [0u8; 8];
         let err = guard.read(&mut a, &mut buf).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
@@ -401,7 +434,10 @@ mod tests {
     async fn idle_guard_stays_alive_while_the_other_direction_is_active() {
         let (mut a, _b) = tokio::io::duplex(64);
         let activity = Activity::new();
-        let guard = IdleGuard { idle: Duration::from_millis(120), activity: &activity };
+        let guard = IdleGuard {
+            idle: Duration::from_millis(120),
+            activity: &activity,
+        };
         let mut buf = [0u8; 8];
         let read = guard.read(&mut a, &mut buf);
         let keepalive = async {
@@ -422,7 +458,10 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let (mut a, mut b) = tokio::io::duplex(64);
         let activity = Activity::new();
-        let guard = IdleGuard { idle: Duration::from_secs(5), activity: &activity };
+        let guard = IdleGuard {
+            idle: Duration::from_secs(5),
+            activity: &activity,
+        };
         b.write_all(b"hi").await.unwrap();
         let mut buf = [0u8; 8];
         let n = guard.read(&mut a, &mut buf).await.unwrap();
@@ -435,7 +474,10 @@ mod tests {
         // A 4-byte pipe nobody reads from: the second write cannot complete.
         let (mut a, _b) = tokio::io::duplex(4);
         let activity = Activity::new();
-        let guard = IdleGuard { idle: Duration::from_millis(50), activity: &activity };
+        let guard = IdleGuard {
+            idle: Duration::from_millis(50),
+            activity: &activity,
+        };
         let err = guard.write_all(&mut a, &[0u8; 64]).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }

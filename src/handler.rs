@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    self, AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
@@ -74,13 +76,14 @@ async fn handle_socks4(mut stream: TcpStream, state: &RuntimeState) -> io::Resul
         target.port
     );
 
-    let (upstream, should_split) = match connect_socks_upstream(state, &target.host, target.port).await {
-        Ok(res) => res,
-        Err(e) => {
-            let _ = socks4::send_reply(&mut stream, socks4::REP_REJECTED, None).await;
-            return Err(e);
-        }
-    };
+    let (upstream, should_split) =
+        match connect_socks_upstream(state, &target.host, target.port).await {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = socks4::send_reply(&mut stream, socks4::REP_REJECTED, None).await;
+                return Err(e);
+            }
+        };
     socks4::send_reply(&mut stream, socks4::REP_GRANTED, upstream.local_addr().ok()).await?;
     tunnel_socks(stream, upstream, state, should_split).await
 }
@@ -99,18 +102,19 @@ async fn handle_socks5(mut stream: TcpStream, state: &RuntimeState) -> io::Resul
         target.port
     );
 
-    let (upstream, should_split) = match connect_socks_upstream(state, &target.host, target.port).await {
-        Ok(res) => res,
-        Err(e) => {
-            let _ = socks5::send_reply(
-                &mut stream,
-                socks5::REP_GENERAL_FAILURE,
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            )
-            .await;
-            return Err(e);
-        }
-    };
+    let (upstream, should_split) =
+        match connect_socks_upstream(state, &target.host, target.port).await {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = socks5::send_reply(
+                    &mut stream,
+                    socks5::REP_GENERAL_FAILURE,
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                )
+                .await;
+                return Err(e);
+            }
+        };
 
     let bound = upstream
         .local_addr()
@@ -261,7 +265,11 @@ async fn handle_http(stream: TcpStream, state: &RuntimeState) -> io::Result<()> 
 
     let decision = state.policy.decide(&req.host, &ips);
     if let Some(reason) = &decision.reason {
-        log::debug!("policy for {} ({reason}): evade={}", req.host, decision.evade);
+        log::debug!(
+            "policy for {} ({reason}): evade={}",
+            req.host,
+            decision.evade
+        );
     }
 
     let port = req.port;
@@ -443,7 +451,10 @@ where
 }
 
 async fn connect_any(ips: &[IpAddr], port: u16) -> io::Result<TcpStream> {
-    connect_any_with(ips, CONNECT_TIMEOUT, move |ip| TcpStream::connect((ip, port))).await
+    connect_any_with(ips, CONNECT_TIMEOUT, move |ip| {
+        TcpStream::connect((ip, port))
+    })
+    .await
 }
 
 /// Interleaves IPv4 and IPv6 addresses (RFC 8305 style) while keeping the first address first.
@@ -452,8 +463,10 @@ fn interleave_addresses(ips: &[IpAddr]) -> Vec<IpAddr> {
         return ips.to_vec();
     }
     let first_is_v4 = ips[0].is_ipv4();
-    let (primary, secondary): (Vec<IpAddr>, Vec<IpAddr>) =
-        ips.iter().copied().partition(|ip| ip.is_ipv4() == first_is_v4);
+    let (primary, secondary): (Vec<IpAddr>, Vec<IpAddr>) = ips
+        .iter()
+        .copied()
+        .partition(|ip| ip.is_ipv4() == first_is_v4);
     let mut out = Vec::with_capacity(ips.len());
     let max_len = primary.len().max(secondary.len());
     for i in 0..max_len {
@@ -668,11 +681,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
-    use base64::engine::general_purpose::STANDARD as BASE64;
-    use base64::Engine as _;
     use crate::bypass::BypassList;
     use crate::dns::{DNSServerKind, IpPreference};
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine as _;
+    use tokio::io::AsyncReadExt;
 
     fn test_state(
         resolver: Arc<CachedResolver>,
@@ -943,7 +956,10 @@ mod tests {
         assert_eq!(method_resp, [0x05, 0x02]);
 
         // RFC 1929 auth
-        client.write_all(&[0x01, 2, b'u', b'1', 2, b'p', b'1']).await.unwrap();
+        client
+            .write_all(&[0x01, 2, b'u', b'1', 2, b'p', b'1'])
+            .await
+            .unwrap();
         let mut auth_resp = [0u8; 2];
         client.read_exact(&mut auth_resp).await.unwrap();
         assert_eq!(auth_resp, [0x01, 0x00]);
@@ -1017,7 +1033,10 @@ mod tests {
             .await
             .unwrap();
         let mut unauth_resp = String::new();
-        unauth_client.read_to_string(&mut unauth_resp).await.unwrap();
+        unauth_client
+            .read_to_string(&mut unauth_resp)
+            .await
+            .unwrap();
         assert!(unauth_resp.starts_with("HTTP/1.1 407 Proxy Authentication Required"));
         assert!(unauth_resp.contains("Proxy-Authenticate: Basic"));
 
@@ -1238,10 +1257,16 @@ mod tests {
         ) -> Poll<io::Result<usize>> {
             Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
         }
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -1272,7 +1297,16 @@ mod tests {
         let (proxy_upstream, mut upstream_side) = tokio::io::duplex(1024);
         let (cr, cw) = tokio::io::split(proxy_client);
         let (ur, uw) = tokio::io::split(proxy_upstream);
-        let task = tokio::spawn(tunnel(cr, cw, ur, uw, false, 4, false, Duration::from_millis(200)));
+        let task = tokio::spawn(tunnel(
+            cr,
+            cw,
+            ur,
+            uw,
+            false,
+            4,
+            false,
+            Duration::from_millis(200),
+        ));
 
         // Only the upstream talks for ~500ms (> idle); the silent client side must not time out.
         for _ in 0..5 {
@@ -1285,7 +1319,11 @@ mod tests {
 
         client_side.shutdown().await.unwrap();
         upstream_side.shutdown().await.unwrap();
-        timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1296,7 +1334,16 @@ mod tests {
         let (ur, _uw) = tokio::io::split(proxy_upstream);
 
         // Idle timeout disabled: only the error can end the tunnel.
-        let task = tokio::spawn(tunnel(cr, cw, ur, BrokenWriter, false, 4, false, Duration::ZERO));
+        let task = tokio::spawn(tunnel(
+            cr,
+            cw,
+            ur,
+            BrokenWriter,
+            false,
+            4,
+            false,
+            Duration::ZERO,
+        ));
         client_side.write_all(b"hello").await.unwrap();
 
         let err = timeout(Duration::from_secs(5), task)
@@ -1342,10 +1389,13 @@ mod tests {
 
         let _silent = TcpStream::connect(addr).await.unwrap();
         let (server_side, _) = listener.accept().await.unwrap();
-        let err = timeout(Duration::from_secs(5), handle_connection(server_side, state))
-            .await
-            .expect("handshake timeout did not fire")
-            .unwrap_err();
+        let err = timeout(
+            Duration::from_secs(5),
+            handle_connection(server_side, state),
+        )
+        .await
+        .expect("handshake timeout did not fire")
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 

@@ -9,7 +9,10 @@ pub enum RuleModeArg {
 }
 
 #[derive(Parser, Debug, Clone)]
-#[command(version, about = "Lightweight HTTP/HTTPS/SOCKS5 proxy for DPI circumvention")]
+#[command(
+    version,
+    about = "Lightweight HTTP/HTTPS/SOCKS5 proxy for DPI circumvention"
+)]
 pub struct Args {
     /// Path to a TOML configuration file (reloaded on SIGHUP on Unix).
     #[arg(short = 'C', long, value_name = "PATH")]
