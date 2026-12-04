@@ -1,3 +1,8 @@
+# 0.2.2
+- Fix a forwarding loop where a request targeting the proxy itself (e.g. `GET /` with `Host: 127.0.0.1:8000`) was proxied back into the proxy, flooding connections until timeouts or file descriptor exhaustion
+- Reject HTTP, CONNECT and SOCKS destinations that resolve to the proxy's own listen address with `508 Loop Detected` (SOCKS: failure reply)
+- Add a per-instance `Via` header to forwarded HTTP requests and reject requests that already passed through this proxy
+
 # 0.2.1
 - Fix `Too many open files` crash: transient `accept()` errors (`EMFILE`, `ENFILE`, ...) are retried with backoff instead of stopping the proxy
 - Close both sockets as soon as either tunnel direction fails; close idle tunnels (`--idle-timeout`) and stalled handshakes (`--handshake-timeout`)
