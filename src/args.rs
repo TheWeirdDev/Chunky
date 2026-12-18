@@ -21,6 +21,7 @@ pub enum FakeSniModeArg {
 #[derive(Parser, Debug, Clone)]
 #[command(
     version,
+    long_version = crate::build_info::long_version(),
     about = "Lightweight HTTP/HTTPS/SOCKS5 proxy for DPI circumvention"
 )]
 pub struct Args {

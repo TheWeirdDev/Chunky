@@ -1,4 +1,5 @@
 mod args;
+mod build_info;
 mod bypass;
 mod config;
 mod dns;
@@ -252,6 +253,7 @@ async fn main() -> io::Result<()> {
         if cfg.verbose { "debug" } else { "info" },
     );
     env_logger::init_from_env(env);
+    build_info::log_startup_banner();
 
     let nofile_limit = limits::raise_nofile_limit();
     let max_connections = cfg.limits.effective_max_connections(nofile_limit);
