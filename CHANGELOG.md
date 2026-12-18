@@ -1,4 +1,4 @@
-# Unreleased
+# 0.3.0
 - Add unprivileged zero-copy SNI spoofing (`--fake-sni-mode zerocopy`, Linux and Android): the decoy ClientHello is sent from shared pages with a low TTL (`--fake-ttl`) or a TCP MD5 signature (`--fake-md5`), then the real bytes are swapped in for the kernel's retransmission. No `CAP_NET_RAW` needed
 - `--fake-sni-mode inject` (the default) keeps the existing `AF_PACKET` injection unchanged
 - With `--fake-sni-mode zerocopy`, `--split-sni` splits the part of the ClientHello after the decoy at SNI/ECH boundaries and into `--chunk-size` records, so a real SNI past the decoy is not sent whole
