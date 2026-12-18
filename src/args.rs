@@ -92,7 +92,8 @@ pub struct Args {
     pub fake_sni_mode: Option<FakeSniModeArg>,
 
     /// With `--fake-sni-mode zerocopy`: drop the decoy with a TCP MD5 signature, which the
-    /// server has no key for, instead of a low TTL.
+    /// server has no key for, instead of a low TTL. Relies on the server's TCP stack dropping
+    /// segments signed with an unknown key; a warning is logged when it accepts one.
     #[arg(long)]
     pub fake_md5: bool,
 

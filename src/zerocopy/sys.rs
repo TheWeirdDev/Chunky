@@ -47,7 +47,9 @@ pub enum BufferKind {
 /// Sends `plan.decoy` on `stream` so it dies before the server, then puts `plan.real` in its
 /// place for the kernel's retransmission. The caller sends `plan.tail` next.
 ///
-/// On error the connection must be closed: the decoy may still be queued.
+/// On error the connection must be closed. Once the decoy is under way, an error leaves the
+/// socket dropping everything it sends and makes its close a reset, so a decoy that is still
+/// queued is discarded rather than retransmitted to the server with the normal TTL.
 pub async fn send_decoy(
     stream: &TcpStream,
     plan: &DecoyPlan,
@@ -81,6 +83,7 @@ pub async fn send_decoy(
     let sent = async {
         buffer.send(stream).await?;
         wait_sent(fd, settle).await?;
+        warn_if_acknowledged(fd, plan.decoy.len(), drop, peer);
         // The segment in the retransmit queue references these pages: from now on it carries
         // the real bytes. They are written before the drop is undone, so no segment can leave
         // with the decoy and the normal TTL.
@@ -88,27 +91,89 @@ pub async fn send_decoy(
         Ok::<(), io::Error>(())
     }
     .await;
-    let restored = restore_drop(fd, &saved);
-
-    match (sent, restored) {
-        (Ok(()), Ok(())) => {
-            log::debug!(
-                "decoy ClientHello ({} bytes) sent to {peer} with {drop}, settled {settle:?}",
-                plan.decoy.len()
-            );
-            Ok(())
-        }
-        (Err(e), Ok(())) => Err(e),
-        (Err(e), Err(restore_err)) => {
-            log::warn!(
-                "could not restore the socket to {peer} after a failed decoy: {restore_err}"
-            );
-            Err(e)
-        }
-        (Ok(()), Err(restore_err)) => Err(io::Error::new(
+    if let Err(e) = sent {
+        // The pages may still hold the decoy and its segment may still be queued: keep the drop
+        // so a retransmission dies too, and reset on close to discard the queue.
+        abort_on_close(fd, peer);
+        return Err(e);
+    }
+    if let Err(restore_err) = restore_drop(fd, &saved) {
+        // Every later segment would die: the connection cannot work.
+        abort_on_close(fd, peer);
+        return Err(io::Error::new(
             restore_err.kind(),
             format!("could not restore the socket after the decoy: {restore_err}"),
-        )),
+        ));
+    }
+    log::debug!(
+        "decoy ClientHello ({} bytes) sent to {peer} with {drop}, settled {settle:?}",
+        plan.decoy.len()
+    );
+    Ok(())
+}
+
+/// Makes closing `fd` send a reset and discard every queued segment (`SO_LINGER` of zero),
+/// instead of retransmitting them while the connection winds down.
+fn abort_on_close(fd: RawFd, peer: SocketAddr) {
+    if let Err(e) = set_linger_zero(fd) {
+        log::warn!("could not arm a reset on close for the failed decoy to {peer}: {e}");
+    }
+}
+
+fn set_linger_zero(fd: RawFd) -> io::Result<()> {
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: `linger` is readable for the length passed.
+    let ret = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            ptr::addr_of!(linger).cast(),
+            mem::size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    check(ret, "setsockopt(SO_LINGER)").map(|_| ())
+}
+
+/// Bytes written to `fd` that the peer has not acknowledged (`SIOCOUTQ`).
+fn unacked_bytes(fd: RawFd) -> io::Result<usize> {
+    let mut unacked: libc::c_int = 0;
+    // SAFETY: SIOCOUTQ (TIOCOUTQ) writes one int.
+    let ret = unsafe { libc::ioctl(fd, libc::TIOCOUTQ as _, &mut unacked) };
+    check(ret, "ioctl(SIOCOUTQ)")?;
+    usize::try_from(unacked)
+        .map_err(|_| io::Error::other(format!("ioctl(SIOCOUTQ) returned {unacked}")))
+}
+
+/// Whether the server acknowledged part of a `decoy_len` byte decoy, the last thing written:
+/// unacknowledged, it alone keeps `unacked` at `decoy_len` or more.
+fn decoy_acknowledged(unacked: usize, decoy_len: usize) -> bool {
+    unacked < decoy_len
+}
+
+/// Warns when the server acknowledged the decoy: `drop` did not stop it, so the server reads
+/// the decoy and the handshake fails. Best effort: an acknowledgement still in flight is missed.
+fn warn_if_acknowledged(fd: RawFd, decoy_len: usize, drop: DropMethod, peer: SocketAddr) {
+    match unacked_bytes(fd) {
+        Ok(unacked) if decoy_acknowledged(unacked, decoy_len) => log::warn!(
+            "the decoy ClientHello reached {peer}: {drop} did not drop it, so the handshake will \
+             likely fail; {}",
+            leak_hint(drop)
+        ),
+        Ok(_) => {}
+        Err(e) => log::debug!("could not check whether {peer} acknowledged the decoy: {e}"),
+    }
+}
+
+fn leak_hint(drop: DropMethod) -> String {
+    match drop {
+        DropMethod::Ttl(ttl) => format!("lower --fake-ttl (now {ttl})"),
+        DropMethod::Md5 => "the server's TCP stack accepts segments signed with an unknown MD5 \
+                            key; use --fake-ttl instead"
+            .to_owned(),
     }
 }
 
@@ -799,6 +864,125 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    fn linger(fd: RawFd) -> libc::linger {
+        let mut value = libc::linger {
+            l_onoff: 0,
+            l_linger: 0,
+        };
+        let mut len = mem::size_of::<libc::linger>() as libc::socklen_t;
+        // SAFETY: `value` is writable for `len` bytes.
+        let ret = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                ptr::addr_of_mut!(value).cast(),
+                &mut len,
+            )
+        };
+        check(ret, "getsockopt(SO_LINGER)").unwrap();
+        value
+    }
+
+    /// A decoy that fails once under way must not leave the socket able to retransmit it with
+    /// the normal TTL: the drop stays, and closing the socket resets it.
+    #[tokio::test]
+    async fn failed_decoy_keeps_the_drop_and_resets_on_close() {
+        let (client, _server) = loopback_pair(IpAddr::from([127, 0, 0, 1])).await.unwrap();
+        let fd = client.as_raw_fd();
+        let peer = client.peer_addr().unwrap();
+        let (level, name) = ttl_option(&peer);
+        let normal_ttl = get_int(fd, level, name, "ttl").unwrap();
+        assert_ne!(normal_ttl, 3);
+        assert_eq!(linger(fd).l_onoff, 0);
+        // A shut-down write side makes the decoy's sendfile fail after the drop is applied.
+        // SAFETY: shutdown(2) on our open socket.
+        check(unsafe { libc::shutdown(fd, libc::SHUT_WR) }, "shutdown").unwrap();
+
+        let decoy = decoy_client_hello("decoy.example", &mut rand::thread_rng());
+        let plan = plan(&real_client_hello(1400), decoy).unwrap();
+        let result = timeout(
+            TEST_TIMEOUT,
+            send_decoy(&client, &plan, DropMethod::Ttl(3), BufferKind::Memfd),
+        )
+        .await
+        .expect("decoy send timed out");
+
+        assert!(result.is_err(), "sending on a shut-down socket must fail");
+        assert_eq!(get_int(fd, level, name, "ttl").unwrap(), 3, "drop kept");
+        let linger = linger(fd);
+        assert_eq!((linger.l_onoff, linger.l_linger), (1, 0), "reset on close");
+    }
+
+    #[tokio::test]
+    async fn unacked_bytes_count_what_the_peer_has_not_acknowledged() {
+        let (mut client, mut server) = loopback_pair(IpAddr::from([127, 0, 0, 1])).await.unwrap();
+        let fd = client.as_raw_fd();
+        let peer = client.peer_addr().unwrap();
+
+        client.write_all(&[7; 100]).await.unwrap();
+        let mut got = [0u8; 100];
+        server.read_exact(&mut got).await.unwrap();
+        timeout(TEST_TIMEOUT, async {
+            while unacked_bytes(fd).unwrap() != 0 {
+                sleep(POLL).await;
+            }
+        })
+        .await
+        .expect("acknowledged bytes must leave the count");
+
+        // The server drops segments signed with a key it does not have: nothing is acknowledged.
+        let saved = apply_drop(fd, DropMethod::Md5, peer).unwrap();
+        client.write_all(&[8; 100]).await.unwrap();
+        sleep(Duration::from_millis(50)).await;
+        let unacked = unacked_bytes(fd).unwrap();
+        assert!(unacked >= 100, "unacked={unacked}");
+        assert!(!decoy_acknowledged(unacked, 100));
+        restore_drop(fd, &saved).unwrap();
+    }
+
+    /// A decoy the drop does not stop reaches the server; that is only worth a warning, and the
+    /// send itself succeeds.
+    #[tokio::test]
+    async fn an_acknowledged_decoy_only_warns() {
+        let (client, mut server) = loopback_pair(IpAddr::from([127, 0, 0, 1])).await.unwrap();
+        let decoy = decoy_client_hello("decoy.example", &mut rand::thread_rng());
+        let plan = plan(&real_client_hello(1400), decoy).unwrap();
+
+        // Loopback delivers any TTL, so the decoy is acknowledged.
+        timeout(
+            TEST_TIMEOUT,
+            send_decoy(&client, &plan, DropMethod::Ttl(64), BufferKind::Memfd),
+        )
+        .await
+        .expect("decoy send timed out")
+        .expect("an acknowledged decoy must not fail the send");
+
+        // Loopback hands the sender's page references to the receive queue, so the overwrite
+        // may show through there: only the length is checked.
+        let mut got = vec![0u8; plan.decoy.len()];
+        timeout(TEST_TIMEOUT, server.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            unacked_bytes(client.as_raw_fd()).unwrap(),
+            0,
+            "acknowledged"
+        );
+        assert_eq!(linger(client.as_raw_fd()).l_onoff, 0, "a normal close");
+    }
+
+    #[test]
+    fn decoy_acknowledgement_and_hints() {
+        assert!(decoy_acknowledged(0, 300));
+        assert!(decoy_acknowledged(299, 300));
+        assert!(!decoy_acknowledged(300, 300));
+        assert!(!decoy_acknowledged(900, 300));
+        assert!(leak_hint(DropMethod::Ttl(9)).contains("--fake-ttl (now 9)"));
+        assert!(leak_hint(DropMethod::Md5).contains("MD5"));
     }
 
     #[test]

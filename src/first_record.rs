@@ -18,7 +18,8 @@ pub enum FirstRecord<'a> {
     Split { chunk_size: usize, split_sni: bool },
     /// Send the ClientHello behind a zero-copy decoy (`--fake-sni-mode zerocopy`). With
     /// `split_tail: Some(chunk_size)` (`--split-sni`), the part after the decoy-sized first record
-    /// is split at SNI/ECH boundaries and into records of at most `chunk_size` bytes.
+    /// is split at SNI/ECH boundaries and into records of at most `chunk_size` bytes, and a
+    /// ClientHello that cannot carry a decoy is split whole, as `Split` would.
     Decoy {
         spoofer: &'a ZeroCopySpoofer,
         split_tail: Option<usize>,
@@ -118,21 +119,7 @@ pub async fn send_first_record<W: TunnelWriter>(
         FirstRecord::Split {
             chunk_size,
             split_sni,
-        } => {
-            let header = [record[0], record[1], record[2]];
-            let payload = &record[5..];
-            let records = tls::split_tls_record(&header, payload, chunk_size, split_sni);
-            log::debug!(
-                "Split TLS ClientHello ({} bytes) into {} records (split_sni={split_sni})",
-                payload.len(),
-                records.len()
-            );
-            for part in records {
-                idle.write_all(writer, &part).await?;
-                writer.flush().await?;
-            }
-            Ok(())
-        }
+        } => send_split(writer, record, chunk_size, split_sni, idle).await,
         FirstRecord::Decoy {
             spoofer,
             split_tail,
@@ -140,8 +127,33 @@ pub async fn send_first_record<W: TunnelWriter>(
     }
 }
 
+/// Sends `record` split into records of at most `chunk_size` bytes, and at its SNI/ECH
+/// boundaries with `split_sni`.
+async fn send_split<W: TunnelWriter>(
+    writer: &mut W,
+    record: &[u8],
+    chunk_size: usize,
+    split_sni: bool,
+    idle: &IdleGuard<'_>,
+) -> io::Result<()> {
+    let header = [record[0], record[1], record[2]];
+    let payload = &record[5..];
+    let records = tls::split_tls_record(&header, payload, chunk_size, split_sni);
+    log::debug!(
+        "Split TLS ClientHello ({} bytes) into {} records (split_sni={split_sni})",
+        payload.len(),
+        records.len()
+    );
+    for part in records {
+        idle.write_all(writer, &part).await?;
+        writer.flush().await?;
+    }
+    Ok(())
+}
+
 /// Sends `record` behind a zero-copy decoy. A record that cannot carry one (not a ClientHello,
-/// or no longer than the decoy) is sent unchanged; a failure once the decoy is under way fails
+/// no longer than the decoy, or a non-TCP upstream) is sent without it: unchanged, or with
+/// `split_tail` split as `--split-sni` alone would. A failure once the decoy is under way fails
 /// the connection, since the decoy may still be queued.
 async fn send_behind_decoy<W: TunnelWriter>(
     writer: &mut W,
@@ -153,13 +165,19 @@ async fn send_behind_decoy<W: TunnelWriter>(
     let plan = match spoofer.plan(record) {
         Ok(plan) => plan,
         Err(e) => {
-            log::warn!("zero-copy SNI spoofing skipped: {e}; sent unchanged");
-            return idle.write_all(writer, record).await;
+            log::warn!(
+                "zero-copy SNI spoofing skipped: {e}; {}",
+                fallback(split_tail)
+            );
+            return send_without_decoy(writer, split_tail, record, idle).await;
         }
     };
     let Some(stream) = writer.tcp_stream() else {
-        log::warn!("zero-copy SNI spoofing needs a TCP upstream; sent unchanged");
-        return idle.write_all(writer, record).await;
+        log::warn!(
+            "zero-copy SNI spoofing needs a TCP upstream; {}",
+            fallback(split_tail)
+        );
+        return send_without_decoy(writer, split_tail, record, idle).await;
     };
     spoofer
         .send_decoy(stream, &plan)
@@ -179,6 +197,29 @@ async fn send_behind_decoy<W: TunnelWriter>(
         writer.flush().await?;
     }
     Ok(())
+}
+
+/// Sends `record` when no decoy can carry it: split at SNI/ECH boundaries and into records of
+/// at most `chunk_size` bytes with `split_tail: Some(chunk_size)`, so `--split-sni` still
+/// protects it; otherwise unchanged.
+async fn send_without_decoy<W: TunnelWriter>(
+    writer: &mut W,
+    split_tail: Option<usize>,
+    record: &[u8],
+    idle: &IdleGuard<'_>,
+) -> io::Result<()> {
+    match split_tail {
+        Some(chunk_size) => send_split(writer, record, chunk_size, true, idle).await,
+        None => idle.write_all(writer, record).await,
+    }
+}
+
+/// How [`send_without_decoy`] sends the record, for the warning.
+fn fallback(split_tail: Option<usize>) -> &'static str {
+    match split_tail {
+        Some(_) => "split at the SNI instead",
+        None => "sent unchanged",
+    }
 }
 
 /// The records that follow the decoy-sized first record of `record`: `plan.tail`, or with
@@ -373,6 +414,53 @@ mod tests {
         rx.read_exact(&mut got).await.unwrap();
         assert_eq!(got[..short.len()], short[..]);
         assert_eq!(got[short.len()..], long[..]);
+    }
+
+    /// With `--split-sni`, a ClientHello that cannot carry a decoy (too short, or a non-TCP
+    /// upstream) is split exactly as plain `--split-sni` splits it, never sent whole.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn decoy_mode_falls_back_to_the_split_with_split_sni() {
+        use crate::tls::test_support::client_hello_record;
+        use crate::zerocopy::DropMethod;
+
+        let sni = b"blocked.example.com";
+        let spoofer = ZeroCopySpoofer::new("decoy.example", DropMethod::Md5).unwrap();
+        let (tx, mut rx) = tokio::io::duplex(64 * 1024);
+        let (_r, mut writer) = tokio::io::split(tx);
+        let activity = Activity::new();
+        let idle = IdleGuard {
+            idle: Duration::from_secs(5),
+            activity: &activity,
+        };
+        let chunk_size = 500;
+        let mode = FirstRecord::Decoy {
+            spoofer: &spoofer,
+            split_tail: Some(chunk_size),
+        };
+        // Too short to hold a decoy; then long enough, but over a non-TCP writer.
+        let short = client_hello_record("blocked.example.com", 0);
+        assert!(spoofer.plan(&short).is_err());
+        let long = client_hello_record("blocked.example.com", 600);
+        assert!(spoofer.plan(&long).is_ok());
+
+        for hello in [&short, &long] {
+            send_first_record(&mut writer, mode, hello, &idle)
+                .await
+                .unwrap();
+            let header = [hello[0], hello[1], hello[2]];
+            let expected = tls::split_tls_record(&header, &hello[5..], chunk_size, true);
+            assert!(expected.len() >= 2);
+
+            let mut got = vec![0u8; expected.iter().map(Vec::len).sum()];
+            rx.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, expected.concat());
+            let payloads = record_payloads(&got);
+            assert!(payloads
+                .iter()
+                .all(|p| !p.windows(sni.len()).any(|w| w == sni)));
+            assert_eq!(payloads.concat(), hello[5..]);
+        }
     }
 
     /// The records a server received: each one's payload, in order.
