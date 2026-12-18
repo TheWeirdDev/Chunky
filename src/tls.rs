@@ -13,16 +13,47 @@ pub fn split_tls_record(
     chunk_size: usize,
     split_sni: bool,
 ) -> Vec<Vec<u8>> {
-    let chunk_size = chunk_size.max(1);
-    if payload.is_empty() {
-        return vec![build_record(header, payload)];
-    }
-
-    let mut boundaries = if split_sni {
+    let boundaries = if split_sni {
         find_client_hello_split_points(payload)
     } else {
         Vec::new()
     };
+    split_at_boundaries(header, payload, chunk_size, boundaries)
+}
+
+/// Splits `payload[skip..]`, the part of a ClientHello handshake `payload` that follows the first
+/// `skip` bytes, into TLS records: at the SNI and ECH split points that fall inside it (found by
+/// parsing the whole `payload`), and into records of at most `chunk_size` bytes.
+///
+/// The zero-copy decoy sends `payload[..skip]` behind the decoy; this breaks up the rest, where
+/// the real SNI may still be.
+pub fn split_tls_record_tail(
+    header: &[u8; 3],
+    payload: &[u8],
+    skip: usize,
+    chunk_size: usize,
+) -> Vec<Vec<u8>> {
+    let skip = skip.min(payload.len());
+    let boundaries = find_client_hello_split_points(payload)
+        .into_iter()
+        .filter(|&point| point > skip)
+        .map(|point| point - skip)
+        .collect();
+    split_at_boundaries(header, &payload[skip..], chunk_size, boundaries)
+}
+
+/// Frames `payload` as TLS records split at `boundaries` (sorted offsets into `payload`) and capped
+/// at `chunk_size` bytes each.
+fn split_at_boundaries(
+    header: &[u8; 3],
+    payload: &[u8],
+    chunk_size: usize,
+    mut boundaries: Vec<usize>,
+) -> Vec<Vec<u8>> {
+    let chunk_size = chunk_size.max(1);
+    if payload.is_empty() {
+        return vec![build_record(header, payload)];
+    }
     boundaries.push(payload.len());
 
     let mut records = Vec::new();
@@ -147,12 +178,19 @@ fn read_u16(buf: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_be_bytes([hi, lo]))
 }
 
+/// ClientHellos for tests in this and other modules.
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn build_test_client_hello(sni: &str, ech_payload: Option<&[u8]>) -> Vec<u8> {
+pub(crate) mod test_support {
+    /// A ClientHello handshake message (no record header) naming `sni`. `padding` bytes of a
+    /// padding extension (`0x0015`) come before the SNI extension, to move the SNI further in, as
+    /// Chrome's shuffled extension order often does.
+    pub(crate) fn client_hello(sni: &str, ech_payload: Option<&[u8]>, padding: usize) -> Vec<u8> {
         let mut exts = Vec::new();
+        if padding > 0 {
+            exts.extend_from_slice(&0x0015u16.to_be_bytes());
+            exts.extend_from_slice(&(padding as u16).to_be_bytes());
+            exts.resize(exts.len() + padding, 0);
+        }
         // SNI extension (0x0000)
         let mut sni_data = Vec::new();
         sni_data.extend_from_slice(&((sni.len() + 3) as u16).to_be_bytes());
@@ -181,6 +219,28 @@ mod tests {
         hs.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
         hs.extend_from_slice(&body);
         hs
+    }
+
+    /// `hello` in a TLS handshake record.
+    pub(crate) fn record_of(hello: Vec<u8>) -> Vec<u8> {
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hello);
+        record
+    }
+
+    /// `client_hello` without ECH, in a TLS record.
+    pub(crate) fn client_hello_record(sni: &str, padding: usize) -> Vec<u8> {
+        record_of(client_hello(sni, None, padding))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_test_client_hello(sni: &str, ech_payload: Option<&[u8]>) -> Vec<u8> {
+        test_support::client_hello(sni, ech_payload, 0)
     }
 
     #[test]
@@ -231,5 +291,59 @@ mod tests {
             reassembled.extend_from_slice(&rec[5..]);
         }
         assert_eq!(reassembled, payload);
+    }
+
+    /// Joins the payloads of `records`, checking each header on the way.
+    fn joined_payloads(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut joined = Vec::new();
+        for rec in records {
+            assert_eq!(&rec[..3], &[0x16, 0x03, 0x01]);
+            assert_eq!(
+                usize::from(u16::from_be_bytes([rec[3], rec[4]])),
+                rec.len() - 5
+            );
+            joined.extend_from_slice(&rec[5..]);
+        }
+        joined
+    }
+
+    #[test]
+    fn split_tail_breaks_an_sni_that_lies_past_the_skipped_part() {
+        let sni = "blocked.example.com";
+        let payload = test_support::client_hello(sni, None, 400);
+        let sni_pos = payload
+            .windows(sni.len())
+            .position(|w| w == sni.as_bytes())
+            .unwrap();
+        let skip = 250;
+        assert!(sni_pos > skip);
+
+        let records = split_tls_record_tail(&[0x16, 0x03, 0x01], &payload, skip, 500);
+        assert_eq!(records.len(), 2);
+        for rec in &records {
+            assert!(!rec.windows(sni.len()).any(|w| w == sni.as_bytes()));
+        }
+        assert_eq!(joined_payloads(&records), payload[skip..]);
+        // The cut is where the whole-ClientHello split point is, shifted by `skip`.
+        let point = find_client_hello_split_points(&payload)[0];
+        assert_eq!(records[0].len() - 5, point - skip);
+    }
+
+    #[test]
+    fn split_tail_ignores_split_points_inside_the_skipped_part() {
+        let payload = test_support::client_hello("blocked.example.com", None, 0);
+        let skip = find_client_hello_split_points(&payload)[0] + 1;
+        let records = split_tls_record_tail(&[0x16, 0x03, 0x01], &payload, skip, 500);
+        assert_eq!(records.len(), 1);
+        assert_eq!(joined_payloads(&records), payload[skip..]);
+    }
+
+    #[test]
+    fn split_tail_caps_records_at_chunk_size() {
+        let payload = test_support::client_hello("blocked.example.com", None, 1000);
+        let records = split_tls_record_tail(&[0x16, 0x03, 0x01], &payload, 100, 300);
+        assert!(records.iter().all(|rec| rec.len() - 5 <= 300));
+        assert!(records.len() >= 4);
+        assert_eq!(joined_payloads(&records), payload[100..]);
     }
 }

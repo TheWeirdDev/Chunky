@@ -119,11 +119,13 @@ Limits:
 - `--fake-ttl` must be high enough to pass the DPI box and low enough to expire before the server. `--fake-md5` needs no tuning, but middleboxes that strip or reject TCP options can drop the decoy before DPI sees it.
 - The first flight costs one extra round trip and the settle wait.
 - If the route's device cannot send scatter-gather data, the kernel may copy the data instead of referencing the pages, and the retransmission then carries the decoy. The TLS handshake then fails (for example "server did not echo the legacy session ID").
-- A ClientHello no longer than the decoy (269 bytes plus the length of the decoy SNI) is sent unchanged, with a warning. `--chunk-size` and `--split-sni` do not apply in this mode.
+- A ClientHello no longer than the decoy (269 bytes plus the length of the decoy SNI) is sent unchanged, with a warning.
+- The decoy only covers the first record. A client that puts the SNI further in (Chrome shuffles its extensions) sends the real SNI in the rest of the ClientHello. Add `--split-sni` to split that part at the SNI and ECH boundaries and into `--chunk-size` records, so the real host name is never sent whole. Without `--split-sni`, the rest goes out as one record and `--chunk-size` is ignored.
 
 ```bash
 chunky --fake-sni www.speedtest.net --fake-sni-mode zerocopy --fake-ttl 4
 chunky --fake-sni www.speedtest.net --fake-sni-mode zerocopy --fake-md5
+chunky --fake-sni www.speedtest.net --fake-sni-mode zerocopy --fake-md5 --split-sni
 ```
 
 ## Bypass and Allowlist Rules

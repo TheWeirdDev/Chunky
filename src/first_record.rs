@@ -7,7 +7,7 @@ use tokio::net::TcpStream;
 
 use crate::limits::IdleGuard;
 use crate::tls;
-use crate::zerocopy::ZeroCopySpoofer;
+use crate::zerocopy::{DecoyPlan, ZeroCopySpoofer};
 
 /// How `forward` sends the first TLS record it reads.
 #[derive(Clone, Copy, Debug)]
@@ -16,8 +16,13 @@ pub enum FirstRecord<'a> {
     Pass,
     /// Split the record (`--chunk-size`, and at SNI/ECH boundaries with `--split-sni`).
     Split { chunk_size: usize, split_sni: bool },
-    /// Send the ClientHello behind a zero-copy decoy (`--fake-sni-mode zerocopy`).
-    Decoy(&'a ZeroCopySpoofer),
+    /// Send the ClientHello behind a zero-copy decoy (`--fake-sni-mode zerocopy`). With
+    /// `split_tail: Some(chunk_size)` (`--split-sni`), the part after the decoy-sized first record
+    /// is split at SNI/ECH boundaries and into records of at most `chunk_size` bytes.
+    Decoy {
+        spoofer: &'a ZeroCopySpoofer,
+        split_tail: Option<usize>,
+    },
 }
 
 impl FirstRecord<'_> {
@@ -128,7 +133,10 @@ pub async fn send_first_record<W: TunnelWriter>(
             }
             Ok(())
         }
-        FirstRecord::Decoy(spoofer) => send_behind_decoy(writer, spoofer, record, idle).await,
+        FirstRecord::Decoy {
+            spoofer,
+            split_tail,
+        } => send_behind_decoy(writer, spoofer, split_tail, record, idle).await,
     }
 }
 
@@ -138,6 +146,7 @@ pub async fn send_first_record<W: TunnelWriter>(
 async fn send_behind_decoy<W: TunnelWriter>(
     writer: &mut W,
     spoofer: &ZeroCopySpoofer,
+    split_tail: Option<usize>,
     record: &[u8],
     idle: &IdleGuard<'_>,
 ) -> io::Result<()> {
@@ -158,8 +167,32 @@ async fn send_behind_decoy<W: TunnelWriter>(
         .map_err(|e| io::Error::new(e.kind(), format!("zero-copy SNI spoofing failed: {e}")))?;
     idle.activity.touch();
     // The rest follows at once: the server SACKs it, which retransmits the real first record.
-    idle.write_all(writer, &plan.tail).await?;
-    writer.flush().await
+    let tail = tail_records(record, &plan, split_tail);
+    if tail.len() > 1 {
+        log::debug!(
+            "Split the ClientHello after the decoy into {} records",
+            tail.len()
+        );
+    }
+    for part in &tail {
+        idle.write_all(writer, part).await?;
+        writer.flush().await?;
+    }
+    Ok(())
+}
+
+/// The records that follow the decoy-sized first record of `record`: `plan.tail`, or with
+/// `split_tail: Some(chunk_size)` the same bytes split at the SNI/ECH boundaries that fall in
+/// them, so a real SNI past the decoy is not sent whole.
+fn tail_records(record: &[u8], plan: &DecoyPlan, split_tail: Option<usize>) -> Vec<Vec<u8>> {
+    match split_tail {
+        None => vec![plan.tail.clone()],
+        Some(chunk_size) => {
+            let header = [record[0], record[1], record[2]];
+            let skip = plan.real.len() - 5;
+            tls::split_tls_record_tail(&header, &record[5..], skip, chunk_size)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -271,9 +304,17 @@ mod tests {
             activity: &activity,
         };
         let hello = record(1500);
-        send_first_record(&mut writer, FirstRecord::Decoy(&spoofer), &hello, &idle)
-            .await
-            .unwrap();
+        send_first_record(
+            &mut writer,
+            FirstRecord::Decoy {
+                spoofer: &spoofer,
+                split_tail: None,
+            },
+            &hello,
+            &idle,
+        )
+        .await
+        .unwrap();
         writer.shutdown().await.unwrap();
 
         let mut got = Vec::new();
@@ -305,16 +346,131 @@ mod tests {
         };
         // Too short to hold a decoy, and a non-TCP writer: both go out unchanged.
         let short = record(40);
-        send_first_record(&mut writer, FirstRecord::Decoy(&spoofer), &short, &idle)
-            .await
-            .unwrap();
+        send_first_record(
+            &mut writer,
+            FirstRecord::Decoy {
+                spoofer: &spoofer,
+                split_tail: None,
+            },
+            &short,
+            &idle,
+        )
+        .await
+        .unwrap();
         let long = record(1500);
-        send_first_record(&mut writer, FirstRecord::Decoy(&spoofer), &long, &idle)
-            .await
-            .unwrap();
+        send_first_record(
+            &mut writer,
+            FirstRecord::Decoy {
+                spoofer: &spoofer,
+                split_tail: None,
+            },
+            &long,
+            &idle,
+        )
+        .await
+        .unwrap();
         let mut got = vec![0u8; short.len() + long.len()];
         rx.read_exact(&mut got).await.unwrap();
         assert_eq!(got[..short.len()], short[..]);
         assert_eq!(got[short.len()..], long[..]);
+    }
+
+    /// The records a server received: each one's payload, in order.
+    fn record_payloads(mut stream: &[u8]) -> Vec<Vec<u8>> {
+        let mut payloads = Vec::new();
+        while !stream.is_empty() {
+            let len = 5 + usize::from(u16::from_be_bytes([stream[3], stream[4]]));
+            payloads.push(stream[5..len].to_vec());
+            stream = &stream[len..];
+        }
+        payloads
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn tail_records_split_an_sni_that_lies_past_the_decoy() {
+        use crate::tls::test_support::client_hello_record;
+        use crate::zerocopy::DropMethod;
+
+        let sni = b"blocked.example.com";
+        let spoofer = ZeroCopySpoofer::new("decoy.example", DropMethod::Md5).unwrap();
+        // 600 bytes of padding put the real SNI well past the ~280 byte decoy.
+        let hello = client_hello_record("blocked.example.com", 600);
+        let plan = spoofer.plan(&hello).unwrap();
+        assert!(plan.tail.windows(sni.len()).any(|w| w == sni));
+
+        assert_eq!(tail_records(&hello, &plan, None), vec![plan.tail.clone()]);
+
+        let split = tail_records(&hello, &plan, Some(16 * 1024));
+        assert_eq!(split.len(), 2);
+        assert!(split
+            .iter()
+            .all(|r| !r.windows(sni.len()).any(|w| w == sni)));
+        let joined: Vec<u8> = record_payloads(&split.concat()).concat();
+        assert_eq!(joined, plan.tail[5..]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn tail_records_split_only_at_points_inside_the_tail() {
+        use crate::tls::test_support::{client_hello, record_of};
+        use crate::zerocopy::DropMethod;
+
+        let spoofer = ZeroCopySpoofer::new("decoy.example", DropMethod::Md5).unwrap();
+        // The SNI comes first, inside the decoy-sized record; a 400 byte ECH extension makes
+        // the tail and holds its only split point.
+        let name = "blocked.example.com";
+        let hello = record_of(client_hello(name, Some(&[0x22; 400]), 0));
+        let plan = spoofer.plan(&hello).unwrap();
+        assert!(plan.real.windows(name.len()).any(|w| w == name.as_bytes()));
+
+        let split = tail_records(&hello, &plan, Some(16 * 1024));
+        assert_eq!(split.len(), 2);
+        assert_eq!(record_payloads(&split.concat()).concat(), plan.tail[5..]);
+    }
+
+    /// The real SNI past the decoy goes out split across records when `split_tail` is set.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn decoy_mode_splits_the_tail_over_tcp() {
+        use crate::tls::test_support::client_hello_record;
+        use crate::zerocopy::DropMethod;
+        use tokio::net::TcpListener;
+
+        let spoofer = ZeroCopySpoofer::new("decoy.example", DropMethod::Md5).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (_reader, mut writer) = client.unwrap().into_split();
+        let (mut server, _) = accepted.unwrap();
+
+        let activity = Activity::new();
+        let idle = IdleGuard {
+            idle: Duration::from_secs(5),
+            activity: &activity,
+        };
+        let sni = b"blocked.example.com";
+        let hello = client_hello_record("blocked.example.com", 600);
+        let mode = FirstRecord::Decoy {
+            spoofer: &spoofer,
+            split_tail: Some(500),
+        };
+        send_first_record(&mut writer, mode, &hello, &idle)
+            .await
+            .unwrap();
+        writer.shutdown().await.unwrap();
+
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), server.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        let payloads = record_payloads(&got);
+        assert!(payloads.len() >= 3, "decoy-sized record plus a split tail");
+        assert!(payloads
+            .iter()
+            .all(|p| !p.windows(sni.len()).any(|w| w == sni)));
+        assert_eq!(payloads.concat(), hello[5..]);
+        assert!(!got.windows(13).any(|w| w == b"decoy.example"));
     }
 }

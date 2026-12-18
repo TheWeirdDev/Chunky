@@ -54,8 +54,11 @@ impl RuntimeState {
         if !evade || !tls_possible {
             return FirstRecord::Pass;
         }
-        if let Some(zerocopy) = self.zerocopy.as_deref() {
-            return FirstRecord::Decoy(zerocopy);
+        if let Some(spoofer) = self.zerocopy.as_deref() {
+            return FirstRecord::Decoy {
+                spoofer,
+                split_tail: self.tls.split_sni.then_some(self.tls.chunk_size),
+            };
         }
         if self.spoofer.is_none() || self.tls.split_sni {
             return FirstRecord::Split {
@@ -1584,11 +1587,31 @@ mod tests {
             let state = with_zerocopy(state);
             assert!(matches!(
                 state.first_record_mode(true, true),
-                FirstRecord::Decoy(_)
+                FirstRecord::Decoy {
+                    split_tail: None,
+                    ..
+                }
             ));
             // Bypassed destinations and plain HTTP never get a decoy.
             assert!(state.first_record_mode(false, true).is_pass());
             assert!(state.first_record_mode(true, false).is_pass());
+
+            // --split-sni also splits what follows the decoy, at --chunk-size.
+            let split_state = with_zerocopy(test_state(
+                local_resolver().await,
+                EvadePolicy::default(),
+                vec![],
+                None,
+                9,
+                true,
+            ));
+            assert!(matches!(
+                split_state.first_record_mode(true, true),
+                FirstRecord::Decoy {
+                    split_tail: Some(9),
+                    ..
+                }
+            ));
         }
     }
 
