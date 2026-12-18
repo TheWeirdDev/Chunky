@@ -6,11 +6,10 @@ use std::io;
 
 use tokio::net::TcpStream;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DropMethod {
-    Ttl(u8),
-    Md5,
-}
+#[path = "drop_method.rs"]
+mod drop_method;
+
+pub use drop_method::DropMethod;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecoyPlan {

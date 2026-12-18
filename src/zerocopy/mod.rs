@@ -13,34 +13,17 @@
 //! only ever receives the real ClientHello. The kernel builds every packet, so no raw sockets or
 //! capabilities are needed, and routing, TCP options and checksums stay correct.
 
+mod drop_method;
 mod plan;
 mod sys;
 
-use std::fmt;
 use std::io;
 
 use tokio::net::TcpStream;
 
+pub use drop_method::DropMethod;
 pub use plan::{DecoyPlan, PlanError};
 use sys::BufferKind;
-
-/// How the decoy is made to die before the origin server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DropMethod {
-    /// Send it with this IP TTL / IPv6 hop limit: past the DPI box, short of the server.
-    Ttl(u8),
-    /// Sign it with a TCP MD5 option (RFC 2385); a server without the key drops it.
-    Md5,
-}
-
-impl fmt::Display for DropMethod {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Ttl(ttl) => write!(f, "TTL {ttl}"),
-            Self::Md5 => write!(f, "a TCP MD5 signature"),
-        }
-    }
-}
 
 /// Sends ClientHellos behind zero-copy decoys. Cheap to build: it holds no sockets or threads.
 #[derive(Debug)]
