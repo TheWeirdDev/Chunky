@@ -1,3 +1,7 @@
+# Unreleased
+- Add unprivileged zero-copy SNI spoofing (`--fake-sni-mode zerocopy`, Linux and Android): the decoy ClientHello is sent from shared pages with a low TTL (`--fake-ttl`) or a TCP MD5 signature (`--fake-md5`), then the real bytes are swapped in for the kernel's retransmission. No `CAP_NET_RAW` needed
+- `--fake-sni-mode inject` (the default) keeps the existing `AF_PACKET` injection unchanged
+
 # 0.2.2
 - Fix a forwarding loop where a request targeting the proxy itself (e.g. `GET /` with `Host: 127.0.0.1:8000`) was proxied back into the proxy, flooding connections until timeouts or file descriptor exhaustion
 - Reject HTTP, CONNECT and SOCKS destinations that resolve to the proxy's own listen address with `508 Loop Detected` (SOCKS: failure reply)

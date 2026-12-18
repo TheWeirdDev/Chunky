@@ -8,6 +8,16 @@ pub enum RuleModeArg {
     Evade,
 }
 
+/// How `--fake-sni` sends its decoy ClientHello.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum FakeSniModeArg {
+    /// Inject a crafted packet through an `AF_PACKET` socket. Needs CAP_NET_RAW.
+    Inject,
+    /// Send the decoy from shared pages, then swap the real bytes in for the kernel's
+    /// retransmission. Needs no privileges, and `--fake-ttl` or `--fake-md5`.
+    Zerocopy,
+}
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     version,
@@ -62,18 +72,29 @@ pub struct Args {
     #[arg(short = '4', long, conflicts_with = "prefer_ipv6")]
     pub prefer_ipv4: bool,
 
-    /// Spoof the SNI: inject a fake ClientHello with this host name before the real one.
-    /// Needs CAP_NET_RAW.
+    /// Spoof the SNI: send a fake ClientHello with this host name before the real one.
+    /// Needs CAP_NET_RAW, unless `--fake-sni-mode zerocopy`.
     #[arg(long, value_name = "HOST")]
     pub fake_sni: Option<String>,
 
-    /// IP TTL (or IPv6 hop limit) for injected fake ClientHello packets (1-255).
+    /// IP TTL (or IPv6 hop limit) for fake ClientHello packets (1-255): past the DPI box, short
+    /// of the server.
     #[arg(long, value_name = "TTL", value_parser = clap::value_parser!(u8).range(1..))]
     pub fake_ttl: Option<u8>,
 
     /// Deliberately corrupt the TCP checksum on injected fake ClientHello packets.
     #[arg(long)]
     pub fake_bad_checksum: bool,
+
+    /// How `--fake-sni` sends the decoy: `inject` (packet injection, needs CAP_NET_RAW) or
+    /// `zerocopy` (no privileges, needs `--fake-ttl` or `--fake-md5`). [default: inject]
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub fake_sni_mode: Option<FakeSniModeArg>,
+
+    /// With `--fake-sni-mode zerocopy`: drop the decoy with a TCP MD5 signature, which the
+    /// server has no key for, instead of a low TTL.
+    #[arg(long)]
+    pub fake_md5: bool,
 
     /// The size of each TLS ClientHello chunk in bytes. [default: 500]
     #[arg(short = 'c', long)]

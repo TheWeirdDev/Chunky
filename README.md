@@ -6,7 +6,7 @@ Chunky is a lightweight HTTP(S), SOCKS4/4a, and SOCKS5 proxy designed to circumv
 
 - **Unified HTTP(S) + SOCKS4/4a + SOCKS5 listener** on a single port (auto-detected per connection), supporting all plain HTTP methods (`GET`, `POST`, `PUT`, `DELETE`, `HEAD`, `OPTIONS`, `PATCH`, etc.) and `CONNECT`
 - **SNI & ECH-aware TLS splitting** (`--split-sni`) with `TCP_NODELAY`, plus configurable `--chunk-size`
-- **SNI spoofing (`--fake-sni`)** on Linux and Android across IPv4, IPv6, and multiple interfaces, with optional `--fake-ttl` and `--fake-bad-checksum`
+- **SNI spoofing (`--fake-sni`)** on Linux and Android across IPv4, IPv6, and multiple interfaces, with optional `--fake-ttl` and `--fake-bad-checksum`, or **unprivileged zero-copy spoofing** (`--fake-sni-mode zerocopy`)
 - **Encrypted & resilient DNS** via DoT, DoH (concurrent `A`/`AAAA` queries), TCP, or UDP, with `--dns-bootstrap`, TTL/LRU caching, and RFC 8305 Happy Eyeballs connection racing
 - **Blocklist (`bypass`) and Allowlist (`evade`) rules** by IP/CIDR, domain/wildcard, TLD, GeoIP country, private ranges, or rule files
 - **TOML configuration (`--config`) with `SIGHUP` hot-reload**, **Basic / SOCKS5 proxy authentication (`--auth`)**, and an integrated **PAC endpoint (`/proxy.pac`)**
@@ -29,7 +29,9 @@ The following CLI options are available (all can also be configured via a TOML f
 - `-4` or `--prefer-ipv4`: Prefer IPv4 addresses when a host has both IPv4 and IPv6. Cannot be used with `-6`. Default: **Disabled**
 - `--fake-sni`: Spoof the SNI: inject a fake ClientHello with this host name before the real one. Needs `CAP_NET_RAW` (e.g. `sudo setcap cap_net_raw+ep <binary>`). Supports IPv4, IPv6, and dynamic multi-interface routing on Linux/Android. Default: **Disabled**
 - `--fake-ttl`: IP TTL (or IPv6 hop limit) for injected fake ClientHello packets (`1..=255`). Sends the fake ClientHello in-sequence so it expires before reaching the origin server.
-- `--fake-bad-checksum`: Deliberately corrupt the TCP checksum on injected fake ClientHello packets so the origin server drops them while DPI inspects them.
+- `--fake-bad-checksum`: Deliberately corrupt the TCP checksum on injected fake ClientHello packets so the origin server drops them while DPI inspects them. Inject mode only.
+- `--fake-sni-mode`: How `--fake-sni` sends its decoy: `inject` (packet injection, needs `CAP_NET_RAW`) or `zerocopy` (no privileges; needs `--fake-ttl` or `--fake-md5`, see [Zero-copy SNI spoofing](#zero-copy-sni-spoofing)). Default: **inject**
+- `--fake-md5`: With `--fake-sni-mode zerocopy`, drop the decoy with a TCP MD5 signature (RFC 2385) the server has no key for, instead of a low TTL.
 - `-c` or `--chunk-size`: The size of each TLS ClientHello chunk in bytes. Default: **500**
 - `--split-sni`: Parse the TLS ClientHello and split at SNI (`0x0000`) and ECH (`0xfe0d`) extension boundaries with `TCP_NODELAY`.
 - `--rule-mode`: `bypass` (default: evade everything except bypass rules) or `evade` (allowlist: evade only evade rules).
@@ -76,6 +78,8 @@ split_sni = true
 # fake_sni = "www.speedtest.net"
 # fake_ttl = 3
 # fake_bad_checksum = false
+# fake_sni_mode = "zerocopy"   # "inject" (default) or "zerocopy"
+# fake_md5 = false             # zerocopy only: drop the decoy with a TCP MD5 signature
 
 [limits]
 # max_connections = 1000
@@ -98,6 +102,29 @@ bypass_file = ["bypass.txt"]
 ```
 
 Run with `chunky --config chunky.toml`, and send `SIGHUP` (`kill -HUP <pid>`) to hot-reload the TOML config, rule files, DNS resolver, and auth credentials without dropping active connections.
+
+## Zero-copy SNI spoofing
+
+`--fake-sni-mode zerocopy` sends the decoy ClientHello without raw sockets, so it needs no `CAP_NET_RAW` or root. It works on Linux and Android.
+
+1. Chunky re-frames the client's ClientHello so its first TLS record is exactly as long as a browser-shaped decoy ClientHello for `--fake-sni`. TLS lets a handshake message span records, so the server still gets the same ClientHello.
+2. The decoy is written into a `memfd` (or, without `memfd_create`, shared memory `vmsplice`d into a pipe) and sent with `sendfile`/`splice`. The segment the kernel queues for retransmission references those pages instead of copying them.
+3. While the decoy is sent, the socket has a low TTL (`--fake-ttl`) or a TCP MD5 key (`--fake-md5`), so the decoy dies before the origin server, but after the DPI box has seen it.
+4. Once the decoy has left the socket, the driver and (for `rtt + rttvar`, 5–500 ms) any queue beyond, chunky overwrites the pages with the real record and restores the socket options. The decoy is never acknowledged, so the kernel retransmits that segment, now carrying the real bytes at the same sequence number with the normal TTL. The rest of the ClientHello follows at once, so the server's SACK triggers a fast retransmit.
+
+The kernel builds every packet, so routing (VPNs, policy routing, multiple interfaces), TCP options, and checksums stay correct.
+
+Limits:
+
+- `--fake-ttl` must be high enough to pass the DPI box and low enough to expire before the server. `--fake-md5` needs no tuning, but middleboxes that strip or reject TCP options can drop the decoy before DPI sees it.
+- The first flight costs one extra round trip and the settle wait.
+- If the route's device cannot send scatter-gather data, the kernel may copy the data instead of referencing the pages, and the retransmission then carries the decoy. The TLS handshake then fails (for example "server did not echo the legacy session ID").
+- A ClientHello no longer than the decoy (269 bytes plus the length of the decoy SNI) is sent unchanged, with a warning. `--chunk-size` and `--split-sni` do not apply in this mode.
+
+```bash
+chunky --fake-sni www.speedtest.net --fake-sni-mode zerocopy --fake-ttl 4
+chunky --fake-sni www.speedtest.net --fake-sni-mode zerocopy --fake-md5
+```
 
 ## Bypass and Allowlist Rules
 

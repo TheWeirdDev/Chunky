@@ -14,6 +14,9 @@ use tokio::time::{sleep, timeout};
 use crate::bypass::{BypassList, EvadePolicy};
 use crate::config::{Credential, TlsSettings};
 use crate::dns::CachedResolver;
+use crate::first_record::{
+    read_first_record, send_first_record, FirstRead, FirstRecord, TunnelWriter,
+};
 use crate::http;
 use crate::limits::{with_timeout, Activity, ConnectionLimits, IdleGuard};
 use crate::loop_guard;
@@ -21,7 +24,7 @@ use crate::pac;
 use crate::socks4;
 use crate::socks5;
 use crate::spoof::Spoofer;
-use crate::tls;
+use crate::zerocopy::ZeroCopySpoofer;
 
 /// How long a single connection attempt may take before failing.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,10 +39,32 @@ pub struct RuntimeState {
     pub tls: TlsSettings,
     pub limits: ConnectionLimits,
     pub spoofer: Option<Arc<Spoofer>>,
+    /// Zero-copy SNI spoofing; when set, `spoofer` is `None`.
+    pub zerocopy: Option<Arc<ZeroCopySpoofer>>,
     pub policy: EvadePolicy,
     pub auth: Vec<Credential>,
     pub pac_path: Option<String>,
     pub pac_proxy: Option<String>,
+}
+
+impl RuntimeState {
+    /// How the client's first TLS record is sent upstream. `evade` is the policy decision and
+    /// `tls_possible` whether TLS may follow (false for plain HTTP requests).
+    fn first_record_mode(&self, evade: bool, tls_possible: bool) -> FirstRecord<'_> {
+        if !evade || !tls_possible {
+            return FirstRecord::Pass;
+        }
+        if let Some(zerocopy) = self.zerocopy.as_deref() {
+            return FirstRecord::Decoy(zerocopy);
+        }
+        if self.spoofer.is_none() || self.tls.split_sni {
+            return FirstRecord::Split {
+                chunk_size: self.tls.chunk_size,
+                split_sni: self.tls.split_sni,
+            };
+        }
+        FirstRecord::Pass
+    }
 }
 
 /// Entry point for every client connection on the unified listening port.
@@ -76,16 +101,15 @@ async fn handle_socks4(mut stream: TcpStream, state: &RuntimeState) -> io::Resul
         target.port
     );
 
-    let (upstream, should_split) =
-        match connect_socks_upstream(state, &target.host, target.port).await {
-            Ok(res) => res,
-            Err(e) => {
-                let _ = socks4::send_reply(&mut stream, socks4::REP_REJECTED, None).await;
-                return Err(e);
-            }
-        };
+    let (upstream, first) = match connect_socks_upstream(state, &target.host, target.port).await {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = socks4::send_reply(&mut stream, socks4::REP_REJECTED, None).await;
+            return Err(e);
+        }
+    };
     socks4::send_reply(&mut stream, socks4::REP_GRANTED, upstream.local_addr().ok()).await?;
-    tunnel_socks(stream, upstream, state, should_split).await
+    tunnel_socks(stream, upstream, state, first).await
 }
 
 async fn handle_socks5(mut stream: TcpStream, state: &RuntimeState) -> io::Result<()> {
@@ -102,32 +126,31 @@ async fn handle_socks5(mut stream: TcpStream, state: &RuntimeState) -> io::Resul
         target.port
     );
 
-    let (upstream, should_split) =
-        match connect_socks_upstream(state, &target.host, target.port).await {
-            Ok(res) => res,
-            Err(e) => {
-                let _ = socks5::send_reply(
-                    &mut stream,
-                    socks5::REP_GENERAL_FAILURE,
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                )
-                .await;
-                return Err(e);
-            }
-        };
+    let (upstream, first) = match connect_socks_upstream(state, &target.host, target.port).await {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = socks5::send_reply(
+                &mut stream,
+                socks5::REP_GENERAL_FAILURE,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            )
+            .await;
+            return Err(e);
+        }
+    };
 
     let bound = upstream
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
     socks5::send_reply(&mut stream, socks5::REP_SUCCEEDED, bound).await?;
-    tunnel_socks(stream, upstream, state, should_split).await
+    tunnel_socks(stream, upstream, state, first).await
 }
 
-async fn connect_socks_upstream(
-    state: &RuntimeState,
+async fn connect_socks_upstream<'a>(
+    state: &'a RuntimeState,
     host: &str,
     port: u16,
-) -> io::Result<(TcpStream, bool)> {
+) -> io::Result<(TcpStream, FirstRecord<'a>)> {
     let ips = state.resolver.lookup_ips_for(host).await?;
     if loop_guard::any_targets_self(&ips, port, &state.listen_host, state.listen_port) {
         log::warn!("refusing SOCKS request to {host}:{port} ({ips:?}): target is this proxy");
@@ -152,18 +175,18 @@ async fn connect_socks_upstream(
     )
     .await?;
 
-    let should_split = decision.evade && (state.spoofer.is_none() || state.tls.split_sni);
-    if should_split {
+    let first = state.first_record_mode(decision.evade, true);
+    if !first.is_pass() {
         let _ = upstream.set_nodelay(true);
     }
-    Ok((upstream, should_split))
+    Ok((upstream, first))
 }
 
 async fn tunnel_socks(
     stream: TcpStream,
     upstream: TcpStream,
     state: &RuntimeState,
-    should_split: bool,
+    first: FirstRecord<'_>,
 ) -> io::Result<()> {
     let (client_reader, client_writer) = stream.into_split();
     let (upstream_reader, upstream_writer) = upstream.into_split();
@@ -172,9 +195,7 @@ async fn tunnel_socks(
         client_writer,
         BufReader::new(upstream_reader),
         upstream_writer,
-        should_split,
-        state.tls.chunk_size,
-        state.tls.split_sni,
+        first,
         state.limits.idle_timeout,
     )
     .await
@@ -284,9 +305,8 @@ async fn handle_http(stream: TcpStream, state: &RuntimeState) -> io::Result<()> 
     )
     .await?;
 
-    let should_split =
-        req.is_https && decision.evade && (state.spoofer.is_none() || state.tls.split_sni);
-    if should_split {
+    let first = state.first_record_mode(decision.evade, req.is_https);
+    if !first.is_pass() {
         let _ = upstream.set_nodelay(true);
     }
 
@@ -309,9 +329,7 @@ async fn handle_http(stream: TcpStream, state: &RuntimeState) -> io::Result<()> 
         writer,
         upstream_reader,
         upstream_writer,
-        should_split,
-        state.tls.chunk_size,
-        state.tls.split_sni,
+        first,
         state.limits.idle_timeout,
     )
     .await
@@ -373,9 +391,14 @@ pub async fn proxy(
         writer,
         upstream_reader,
         upstream_writer,
-        req.is_https && spoofer.is_none() && bypassed.is_none(),
-        chunk_size,
-        false,
+        if req.is_https && spoofer.is_none() && bypassed.is_none() {
+            FirstRecord::Split {
+                chunk_size,
+                split_sni: false,
+            }
+        } else {
+            FirstRecord::Pass
+        },
         ConnectionLimits::default().idle_timeout,
     )
     .await
@@ -393,16 +416,14 @@ async fn tunnel<CR, CW, UR, UW>(
     client_writer: CW,
     upstream_reader: UR,
     upstream_writer: UW,
-    needs_tls_split: bool,
-    chunk_size: usize,
-    split_sni: bool,
+    first: FirstRecord<'_>,
     idle_timeout: Duration,
 ) -> io::Result<()>
 where
     CR: AsyncRead + Unpin,
-    CW: AsyncWrite + Unpin,
+    CW: TunnelWriter,
     UR: AsyncRead + Unpin,
-    UW: AsyncWrite + Unpin,
+    UW: TunnelWriter,
 {
     let activity = Activity::new();
     let idle = IdleGuard {
@@ -411,23 +432,13 @@ where
     };
     activity.touch();
     tokio::try_join!(
-        forward(
-            client_reader,
-            upstream_writer,
-            needs_tls_split,
-            "client",
-            chunk_size,
-            split_sni,
-            &idle,
-        ),
+        forward(client_reader, upstream_writer, first, "client", &idle),
         forward(
             upstream_reader,
             client_writer,
-            false,
+            FirstRecord::Pass,
             "server",
-            chunk_size,
-            false,
-            &idle,
+            &idle
         ),
     )?;
     Ok(())
@@ -595,75 +606,42 @@ async fn read_request_head<R: AsyncBufRead + Unpin>(
 
 /// Copies bytes from `reader` to `writer` until EOF.
 ///
-/// When `needs_tls_split` is set, inspects the first write; if it starts with a TLS Handshake
-/// record (`0x16 0x03 <4`), splits the record (at SNI/ECH boundaries when `split_sni` is set,
-/// and/or into `chunk_size` records) and sends each record separately. Non-TLS traffic (such as
-/// SSH or plain protocols over SOCKS5) is forwarded immediately without blocking for extra bytes.
+/// Unless `first` is [`FirstRecord::Pass`], inspects the first write; if it starts with a TLS
+/// handshake record (`0x16 0x03 <4`), reads that whole record and sends it as `first` says.
+/// Non-TLS traffic (such as SSH or plain protocols over SOCKS5) is forwarded immediately without
+/// blocking for extra bytes.
 async fn forward<R, W>(
     mut reader: R,
     mut writer: W,
-    needs_tls_split: bool,
+    first: FirstRecord<'_>,
     name: &str,
-    chunk_size: usize,
-    split_sni: bool,
     idle: &IdleGuard<'_>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    W: TunnelWriter,
 {
     let mut buf = [0u8; 4096];
 
-    if needs_tls_split {
-        let n = idle.read(&mut reader, &mut buf).await?;
-        if n == 0 {
-            writer.shutdown().await?;
-            log::debug!("Connection closed by {name}");
-            return Ok(());
-        }
-        if buf[0] == 0x16 {
-            let mut initial = buf[..n].to_vec();
-            while initial.len() < 5 {
-                let m = idle.read(&mut reader, &mut buf).await?;
-                if m == 0 {
-                    idle.write_all(&mut writer, &initial).await?;
-                    writer.shutdown().await?;
-                    return Ok(());
-                }
-                initial.extend_from_slice(&buf[..m]);
+    if !first.is_pass() {
+        match read_first_record(&mut reader, &mut buf, idle).await? {
+            FirstRead::Eof => {
+                writer.shutdown().await?;
+                log::debug!("Connection closed by {name}");
+                return Ok(());
             }
-            let header: [u8; 3] = [initial[0], initial[1], initial[2]];
-            if tls::is_tls_handshake(&header) {
-                let record_len = u16::from_be_bytes([initial[3], initial[4]]) as usize;
-                let total_len = 5 + record_len;
-                while initial.len() < total_len {
-                    let m = idle.read(&mut reader, &mut buf).await?;
-                    if m == 0 {
-                        idle.write_all(&mut writer, &initial).await?;
-                        writer.shutdown().await?;
-                        return Ok(());
-                    }
-                    initial.extend_from_slice(&buf[..m]);
-                }
-                let payload = &initial[5..total_len];
-                let records = tls::split_tls_record(&header, payload, chunk_size, split_sni);
-                log::debug!(
-                    "Split TLS ClientHello ({} bytes) into {} records (split_sni={split_sni})",
-                    payload.len(),
-                    records.len()
-                );
-                for record in records {
-                    idle.write_all(&mut writer, &record).await?;
-                    writer.flush().await?;
-                }
-                if initial.len() > total_len {
-                    idle.write_all(&mut writer, &initial[total_len..]).await?;
-                }
-            } else {
-                idle.write_all(&mut writer, &initial).await?;
+            FirstRead::Truncated(bytes) => {
+                idle.write_all(&mut writer, &bytes).await?;
+                writer.shutdown().await?;
+                return Ok(());
             }
-        } else {
-            idle.write_all(&mut writer, &buf[..n]).await?;
+            FirstRead::Other(bytes) => idle.write_all(&mut writer, &bytes).await?,
+            FirstRead::Tls { bytes, record_len } => {
+                send_first_record(&mut writer, first, &bytes[..record_len], idle).await?;
+                if bytes.len() > record_len {
+                    idle.write_all(&mut writer, &bytes[record_len..]).await?;
+                }
+            }
         }
     }
 
@@ -683,6 +661,7 @@ mod tests {
     use super::*;
     use crate::bypass::BypassList;
     use crate::dns::{DNSServerKind, IpPreference};
+    use crate::tls;
     use base64::engine::general_purpose::STANDARD as BASE64;
     use base64::Engine as _;
     use tokio::io::AsyncReadExt;
@@ -705,9 +684,12 @@ mod tests {
                 fake_sni: None,
                 fake_ttl: None,
                 fake_bad_checksum: false,
+                fake_sni_mode: crate::config::FakeSniMode::Inject,
+                fake_md5: false,
             },
             limits: ConnectionLimits::default(),
             spoofer: None,
+            zerocopy: None,
             policy,
             auth,
             pac_path,
@@ -1249,6 +1231,8 @@ mod tests {
     /// A writer whose every write fails, to simulate an upstream that reset the connection.
     struct BrokenWriter;
 
+    impl TunnelWriter for BrokenWriter {}
+
     impl AsyncWrite for BrokenWriter {
         fn poll_write(
             self: Pin<&mut Self>,
@@ -1281,7 +1265,14 @@ mod tests {
         let started = std::time::Instant::now();
         let res = timeout(
             Duration::from_secs(5),
-            tunnel(cr, cw, ur, uw, false, 4, false, Duration::from_millis(100)),
+            tunnel(
+                cr,
+                cw,
+                ur,
+                uw,
+                FirstRecord::Pass,
+                Duration::from_millis(100),
+            ),
         )
         .await
         .expect("idle tunnel must not hang");
@@ -1302,9 +1293,7 @@ mod tests {
             cw,
             ur,
             uw,
-            false,
-            4,
-            false,
+            FirstRecord::Pass,
             Duration::from_millis(200),
         ));
 
@@ -1339,9 +1328,7 @@ mod tests {
             cw,
             ur,
             BrokenWriter,
-            false,
-            4,
-            false,
+            FirstRecord::Pass,
             Duration::ZERO,
         ));
         client_side.write_all(b"hello").await.unwrap();
@@ -1417,6 +1404,7 @@ mod tests {
             tls: base.tls.clone(),
             limits: ConnectionLimits::default(),
             spoofer: None,
+            zerocopy: None,
             policy: EvadePolicy::default(),
             auth: vec![],
             pac_path: None,
@@ -1550,5 +1538,124 @@ mod tests {
         assert_eq!(rep, [0x05, socks5::REP_GENERAL_FAILURE]);
         sleep(Duration::from_millis(100)).await;
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    async fn local_resolver() -> Arc<CachedResolver> {
+        Arc::new(
+            CachedResolver::new("127.0.0.1", DNSServerKind::Tcp, IpPreference::Any)
+                .await
+                .unwrap(),
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn with_zerocopy(state: Arc<RuntimeState>) -> Arc<RuntimeState> {
+        use crate::zerocopy::DropMethod;
+
+        let mut state = Arc::into_inner(state).expect("fresh state");
+        state.zerocopy = Some(Arc::new(
+            ZeroCopySpoofer::new("decoy.example", DropMethod::Md5).unwrap(),
+        ));
+        Arc::new(state)
+    }
+
+    #[tokio::test]
+    async fn first_record_mode_follows_policy_and_spoofing() {
+        let state = test_state(
+            local_resolver().await,
+            EvadePolicy::default(),
+            vec![],
+            None,
+            7,
+            false,
+        );
+        assert!(state.first_record_mode(false, true).is_pass());
+        assert!(state.first_record_mode(true, false).is_pass());
+        assert!(matches!(
+            state.first_record_mode(true, true),
+            FirstRecord::Split {
+                chunk_size: 7,
+                split_sni: false
+            }
+        ));
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let state = with_zerocopy(state);
+            assert!(matches!(
+                state.first_record_mode(true, true),
+                FirstRecord::Decoy(_)
+            ));
+            // Bypassed destinations and plain HTTP never get a decoy.
+            assert!(state.first_record_mode(false, true).is_pass());
+            assert!(state.first_record_mode(true, false).is_pass());
+        }
+    }
+
+    /// SOCKS5 CONNECT through a zero-copy spoofing proxy: the upstream receives the client's
+    /// ClientHello re-framed in two records, intact, and never the decoy.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn socks5_tunnel_sends_the_client_hello_behind_a_zerocopy_decoy() {
+        use tokio::net::TcpListener;
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let upstream = tokio::spawn(async move {
+            let (mut s, _) = upstream_listener.accept().await.unwrap();
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let state = with_zerocopy(test_state(
+            local_resolver().await,
+            EvadePolicy::default(),
+            vec![],
+            None,
+            500,
+            false,
+        ));
+        let proxy_task = tokio::spawn(async move {
+            let (stream, _) = proxy_listener.accept().await.unwrap();
+            handle_connection(stream, state).await
+        });
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut method = [0u8; 2];
+        client.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [0x05, 0x00]);
+        let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        req.extend_from_slice(&upstream_port.to_be_bytes());
+        client.write_all(&req).await.unwrap();
+        let mut rep = [0u8; 10];
+        client.read_exact(&mut rep).await.unwrap();
+        assert_eq!(&rep[..2], &[0x05, 0x00]);
+
+        let mut hello = vec![0x16, 0x03, 0x01, 0x05, 0xdc, 0x01];
+        hello.resize(5 + 1500, 0x5a);
+        client.write_all(&hello).await.unwrap();
+        client.write_all(b"after").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let got = timeout(Duration::from_secs(10), upstream)
+            .await
+            .expect("upstream never finished")
+            .unwrap();
+        let first_len = 5 + usize::from(u16::from_be_bytes([got[3], got[4]]));
+        let second_len =
+            5 + usize::from(u16::from_be_bytes([got[first_len + 3], got[first_len + 4]]));
+        assert!(first_len < hello.len(), "the ClientHello must be re-framed");
+        let mut payload = got[5..first_len].to_vec();
+        payload.extend_from_slice(&got[first_len + 5..first_len + second_len]);
+        assert_eq!(payload, hello[5..]);
+        assert_eq!(&got[first_len + second_len..], b"after");
+        assert!(!got.windows(13).any(|w| w == b"decoy.example"));
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        proxy_task.await.unwrap().unwrap();
     }
 }

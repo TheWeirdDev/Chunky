@@ -2,6 +2,7 @@ mod args;
 mod bypass;
 mod config;
 mod dns;
+mod first_record;
 mod handler;
 mod http;
 mod limits;
@@ -12,6 +13,11 @@ mod socks5;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod spoof;
 mod tls;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod zerocopy;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[path = "zerocopy/unsupported.rs"]
+mod zerocopy;
 
 /// SNI spoofing needs AF_PACKET sockets, which only Linux and Android have. Elsewhere `--fake-sni`
 /// is accepted but fails at startup.
@@ -65,10 +71,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::args::Args;
 use crate::bypass::RuleMode;
-use crate::config::ResolvedConfig;
+use crate::config::{FakeSniMode, ResolvedConfig, TlsSettings};
 use crate::dns::CachedResolver;
 use crate::handler::RuntimeState;
 use crate::spoof::{SpoofOptions, Spoofer};
+use crate::zerocopy::{DropMethod, ZeroCopySpoofer};
 
 #[derive(Clone, PartialEq, Eq)]
 struct ActiveSpoof {
@@ -101,7 +108,7 @@ async fn build_runtime_state(
     );
 
     let next_spoof = match &cfg.tls.fake_sni {
-        Some(sni) => {
+        Some(sni) if cfg.tls.fake_sni_mode == FakeSniMode::Inject => {
             let wanted = ActiveSpoof {
                 fake_sni: sni.clone(),
                 fake_ttl: cfg.tls.fake_ttl,
@@ -119,6 +126,7 @@ async fn build_runtime_state(
                 Some((wanted, Arc::new(spoofer)))
             }
         }
+        Some(_) => None,
         None => {
             log::info!(
                 "TLS splitting: chunk_size={}, split_sni={}",
@@ -151,6 +159,7 @@ async fn build_runtime_state(
         log::info!("PAC endpoint enabled at {pac}");
     }
 
+    let zerocopy = start_zerocopy(&cfg.tls)?.map(Arc::new);
     let spoofer = next_spoof.as_ref().map(|(_, s)| s.clone());
     let state = Arc::new(RuntimeState {
         listen_host: cfg.host,
@@ -159,6 +168,7 @@ async fn build_runtime_state(
         tls: cfg.tls,
         limits: cfg.limits,
         spoofer,
+        zerocopy,
         policy: cfg.policy,
         auth: cfg.auth,
         pac_path: cfg.pac_path,
@@ -183,19 +193,56 @@ fn start_spoofer(opts: &ActiveSpoof) -> io::Result<Spoofer> {
     Ok(spoofer)
 }
 
+/// Builds the zero-copy spoofer when `fake_sni_mode = zerocopy`. It holds no sockets or
+/// threads, so every reload simply builds a new one.
+fn start_zerocopy(tls: &TlsSettings) -> io::Result<Option<ZeroCopySpoofer>> {
+    let Some(sni) = tls.fake_sni.as_deref() else {
+        return Ok(None);
+    };
+    if tls.fake_sni_mode != FakeSniMode::ZeroCopy {
+        return Ok(None);
+    }
+    let drop = match (tls.fake_ttl, tls.fake_md5) {
+        (_, true) => DropMethod::Md5,
+        (Some(ttl), false) => DropMethod::Ttl(ttl),
+        (None, false) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "fake_sni_mode = zerocopy needs fake_ttl or fake_md5",
+            ))
+        }
+    };
+    let spoofer = ZeroCopySpoofer::new(sni, drop).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("zero-copy SNI spoofing could not start: {e}"),
+        )
+    })?;
+    log::info!(
+        "Zero-copy SNI spoofing enabled (fake_sni={}, decoy dropped with {})",
+        spoofer.fake_sni(),
+        spoofer.drop_method()
+    );
+    Ok(Some(spoofer))
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args = Args::parse();
     let cfg = ResolvedConfig::load(&args)?;
 
-    if cfg.tls.fake_sni.is_some() && !spoof::has_cap_net_raw() {
+    if cfg.tls.fake_sni.is_some()
+        && cfg.tls.fake_sni_mode == FakeSniMode::Inject
+        && !spoof::has_cap_net_raw()
+    {
         let binary = std::env::current_exe()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| "<chunky>".to_string());
         eprintln!(
             "--fake-sni needs CAP_NET_RAW, which this process does not have.\n\
              Grant it once with: sudo setcap cap_net_raw+ep {binary}\n\
-             Then run chunky again. Without --fake-sni, no extra permissions are needed."
+             Then run chunky again. Without --fake-sni, or with --fake-sni-mode zerocopy,\n\
+             no extra permissions are needed."
         );
         std::process::exit(1);
     }
@@ -361,6 +408,7 @@ mod tests {
             tls: cfg.tls,
             limits: cfg.limits,
             spoofer: None,
+            zerocopy: None,
             policy: cfg.policy,
             auth: cfg.auth,
             pac_path: cfg.pac_path,

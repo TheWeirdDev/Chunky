@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::args::{Args, RuleModeArg};
+use crate::args::{Args, FakeSniModeArg, RuleModeArg};
 use crate::bypass::{BypassList, EvadePolicy, RuleMode};
 use crate::dns::{DNSServerKind, IpPreference};
 use crate::limits::{ConnectionLimits, DEFAULT_HANDSHAKE_TIMEOUT_SECS, DEFAULT_IDLE_TIMEOUT_SECS};
@@ -65,6 +65,8 @@ pub struct TomlTlsConfig {
     pub fake_sni: Option<String>,
     pub fake_ttl: Option<u8>,
     pub fake_bad_checksum: Option<bool>,
+    pub fake_sni_mode: Option<String>,
+    pub fake_md5: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -120,6 +122,28 @@ impl<T> OneOrMany<T> {
     }
 }
 
+/// How `fake_sni` sends its decoy ClientHello.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FakeSniMode {
+    /// Packet injection through `AF_PACKET` (`crate::spoof`). Needs `CAP_NET_RAW`.
+    #[default]
+    Inject,
+    /// Kernel retransmission of swapped shared pages (`crate::zerocopy`). Unprivileged.
+    ZeroCopy,
+}
+
+impl FakeSniMode {
+    fn parse(raw: &str) -> io::Result<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "inject" => Ok(Self::Inject),
+            "zerocopy" | "zero-copy" | "zero_copy" => Ok(Self::ZeroCopy),
+            other => Err(invalid_input(format!(
+                "invalid tls.fake_sni_mode {other:?}: expected \"inject\" or \"zerocopy\""
+            ))),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TlsSettings {
     pub chunk_size: usize,
@@ -127,6 +151,8 @@ pub struct TlsSettings {
     pub fake_sni: Option<String>,
     pub fake_ttl: Option<u8>,
     pub fake_bad_checksum: bool,
+    pub fake_sni_mode: FakeSniMode,
+    pub fake_md5: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -186,6 +212,25 @@ impl ResolvedConfig {
         let fake_bad_checksum =
             args.fake_bad_checksum || toml.tls.fake_bad_checksum.unwrap_or(false);
         let split_sni = args.split_sni || toml.tls.split_sni.unwrap_or(false);
+        let fake_sni_mode = match args.fake_sni_mode {
+            Some(FakeSniModeArg::Inject) => FakeSniMode::Inject,
+            Some(FakeSniModeArg::Zerocopy) => FakeSniMode::ZeroCopy,
+            None => toml
+                .tls
+                .fake_sni_mode
+                .as_deref()
+                .map(FakeSniMode::parse)
+                .transpose()?
+                .unwrap_or_default(),
+        };
+        let fake_md5 = args.fake_md5 || toml.tls.fake_md5.unwrap_or(false);
+        validate_fake_sni_options(
+            fake_sni.is_some(),
+            fake_sni_mode,
+            fake_ttl,
+            fake_bad_checksum,
+            fake_md5,
+        )?;
 
         let limits = ConnectionLimits {
             max_connections: args.max_connections.or(toml.limits.max_connections),
@@ -267,6 +312,8 @@ impl ResolvedConfig {
                 fake_sni,
                 fake_ttl,
                 fake_bad_checksum,
+                fake_sni_mode,
+                fake_md5,
             },
             limits,
             dns: DnsSettings {
@@ -440,6 +487,36 @@ fn build_policy(args: &Args, toml: &TomlRulesConfig) -> io::Result<EvadePolicy> 
     Ok(EvadePolicy::new(mode, bypass, evade))
 }
 
+/// Rejects option combinations the chosen `fake_sni_mode` cannot honour.
+fn validate_fake_sni_options(
+    has_fake_sni: bool,
+    mode: FakeSniMode,
+    fake_ttl: Option<u8>,
+    fake_bad_checksum: bool,
+    fake_md5: bool,
+) -> io::Result<()> {
+    match mode {
+        FakeSniMode::Inject if fake_md5 => {
+            Err(invalid_input("fake_md5 needs fake_sni_mode = zerocopy"))
+        }
+        FakeSniMode::Inject => Ok(()),
+        FakeSniMode::ZeroCopy if fake_bad_checksum => Err(invalid_input(
+            "fake_bad_checksum is not available with fake_sni_mode = zerocopy \
+             (the kernel computes checksums); use fake_ttl or fake_md5",
+        )),
+        FakeSniMode::ZeroCopy if fake_ttl.is_some() && fake_md5 => Err(invalid_input(
+            "fake_ttl and fake_md5 are alternatives: set only one",
+        )),
+        FakeSniMode::ZeroCopy if has_fake_sni && fake_ttl.is_none() && !fake_md5 => {
+            Err(invalid_input(
+                "fake_sni_mode = zerocopy needs fake_ttl (a TTL that expires past the DPI box \
+                 but before the server) or fake_md5",
+            ))
+        }
+        FakeSniMode::ZeroCopy => Ok(()),
+    }
+}
+
 fn invalid_input(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
@@ -558,5 +635,87 @@ bypass_private = true
         let args = parse_args(&["--evade-domain", "example.com"]);
         let resolved = ResolvedConfig::load(&args).unwrap();
         assert_eq!(resolved.policy.mode(), RuleMode::Evade);
+    }
+
+    #[test]
+    fn fake_sni_mode_defaults_to_inject() {
+        let resolved = ResolvedConfig::merge(&parse_args(&[]), TomlConfig::default()).unwrap();
+        assert_eq!(resolved.tls.fake_sni_mode, FakeSniMode::Inject);
+        assert!(!resolved.tls.fake_md5);
+    }
+
+    #[test]
+    fn zerocopy_mode_comes_from_toml_and_cli_overrides() {
+        let toml: TomlConfig = toml::from_str(
+            "[tls]\nfake_sni = \"a.example\"\nfake_sni_mode = \"zerocopy\"\nfake_md5 = true\n",
+        )
+        .unwrap();
+        let resolved = ResolvedConfig::merge(&parse_args(&[]), toml).unwrap();
+        assert_eq!(resolved.tls.fake_sni_mode, FakeSniMode::ZeroCopy);
+        assert!(resolved.tls.fake_md5);
+
+        let toml: TomlConfig =
+            toml::from_str("[tls]\nfake_sni = \"a.example\"\nfake_sni_mode = \"zerocopy\"\n")
+                .unwrap();
+        let args = parse_args(&["--fake-sni-mode", "inject"]);
+        let resolved = ResolvedConfig::merge(&args, toml).unwrap();
+        assert_eq!(resolved.tls.fake_sni_mode, FakeSniMode::Inject);
+
+        let args = parse_args(&[
+            "--fake-sni",
+            "a.example",
+            "--fake-sni-mode",
+            "zerocopy",
+            "--fake-ttl",
+            "6",
+        ]);
+        let resolved = ResolvedConfig::merge(&args, TomlConfig::default()).unwrap();
+        assert_eq!(resolved.tls.fake_sni_mode, FakeSniMode::ZeroCopy);
+        assert_eq!(resolved.tls.fake_ttl, Some(6));
+    }
+
+    #[test]
+    fn rejects_fake_sni_options_the_mode_cannot_use() {
+        let cases: [&[&str]; 5] = [
+            // zerocopy needs a way to drop the decoy
+            &["--fake-sni", "a.example", "--fake-sni-mode", "zerocopy"],
+            // the kernel computes checksums
+            &[
+                "--fake-sni",
+                "a.example",
+                "--fake-sni-mode",
+                "zerocopy",
+                "--fake-ttl",
+                "5",
+                "--fake-bad-checksum",
+            ],
+            // one drop method at a time
+            &[
+                "--fake-sni-mode",
+                "zerocopy",
+                "--fake-ttl",
+                "5",
+                "--fake-md5",
+            ],
+            // MD5 is zerocopy only
+            &["--fake-sni", "a.example", "--fake-md5"],
+            &["--fake-md5"],
+        ];
+        for case in cases {
+            match ResolvedConfig::merge(&parse_args(case), TomlConfig::default()) {
+                Err(err) => assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{case:?}"),
+                Ok(_) => panic!("{case:?} must be rejected"),
+            }
+        }
+        let toml: TomlConfig = toml::from_str("[tls]\nfake_sni_mode = \"raw\"\n").unwrap();
+        assert!(ResolvedConfig::merge(&parse_args(&[]), toml).is_err());
+        assert!(Args::try_parse_from(["chunky", "--fake-sni-mode", "raw"]).is_err());
+    }
+
+    #[test]
+    fn zerocopy_mode_without_fake_sni_is_accepted_and_inert() {
+        let args = parse_args(&["--fake-sni-mode", "zerocopy"]);
+        let resolved = ResolvedConfig::merge(&args, TomlConfig::default()).unwrap();
+        assert_eq!(resolved.tls.fake_sni, None);
     }
 }
